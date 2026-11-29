@@ -119,6 +119,37 @@ def test_cli_runs_catalog_and_persists_records(test_run: RunContext) -> None:
     asyncio.run(assert_persisted_results())
 
 
+def test_cli_summary_records_selector_fallbacks(test_run: RunContext) -> None:
+    arguments = [
+        "run",
+        "--url",
+        test_run.scenario_url(
+            "selector-failure",
+            total_pages=2,
+            selector_failure_target="next_page",
+            selector_failure_mode="changed",
+            selector_failure_page=1,
+        ),
+        "--job-id",
+        "selector-fallback",
+        "--database",
+        str(test_run.storage_dir / "selector-fallback.sqlite3"),
+        "--page-limit",
+        "2",
+        "--output-format",
+        "json",
+    ]
+    result = _run_cli(arguments)
+    command = [sys.executable, "-m", "resilient_browser_automation", *arguments]
+    details = _failure_details(command, result)
+
+    assert result.returncode == 0, details
+    summary = json.loads(result.stdout)
+    assert summary["outcome"] == "completed", details
+    assert summary["item_count"] == 10, details
+    assert summary["selector_fallbacks"] == ["next_page:role=button[name='Next page']"], details
+
+
 def test_cli_rejects_invalid_page_limit() -> None:
     arguments = ["run", "--url", "http://127.0.0.1:1/catalog", "--page-limit", "0"]
     result = _run_cli(arguments)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -43,6 +44,8 @@ class CatalogSelectors:
     def __post_init__(self) -> None:
         if any(not value.strip() for value in self.__slots_values()):
             raise ValueError("catalog selector values must not be empty")
+        if not re.fullmatch(r"[A-Za-z_:][A-Za-z0-9_.:-]*", self.item_id_attribute):
+            raise ValueError("item ID attribute must be a valid HTML attribute name")
 
     def __slots_values(self) -> tuple[str, ...]:
         return (
@@ -69,6 +72,7 @@ class CatalogResult:
     records: tuple[CatalogRecord, ...]
     pages_collected: int
     end_reason: CatalogEndReason
+    fallbacks_used: tuple[str, ...] = ()
 
 
 class CatalogAdapter:
@@ -80,15 +84,18 @@ class CatalogAdapter:
         *,
         selectors: CatalogSelectors = CatalogSelectors(),
         readiness_timeout_ms: int = 10_000,
+        selector_timeout_ms: int = 1_000,
         on_authentication_required: Callable[[Page], Awaitable[None]] | None = None,
     ) -> None:
-        if readiness_timeout_ms <= 0:
-            raise ValueError("readiness_timeout_ms must be positive")
+        if readiness_timeout_ms <= 0 or selector_timeout_ms <= 0:
+            raise ValueError("readiness and selector timeouts must be positive")
         self._page = page
         self._selectors = selectors
         self._readiness_timeout_ms = readiness_timeout_ms
+        self._selector_timeout_ms = selector_timeout_ms
         self._on_authentication_required = on_authentication_required
         self._last_error_response: Response | None = None
+        self._fallbacks_used: list[str] = []
         self._page.on("response", self._capture_error_response)
 
     async def extract(
@@ -110,20 +117,21 @@ class CatalogAdapter:
             records.extend(page_records)
             if on_page is not None:
                 await on_page(page_number, page_records)
-            next_page = self._page.get_by_test_id(self._selectors.next_page)
-            next_count = await next_page.count()
-            visible_controls = self._page.locator("nav button")
-            control_count = await visible_controls.count()
-            if next_count > 1:
-                raise ExtractionContractError("catalog has multiple next-page controls")
-            if next_count == 0:
-                if control_count:
-                    raise ExtractionContractError(
-                        "catalog next-page control is missing its required marker"
-                    )
-                return CatalogResult(tuple(records), page_number, CatalogEndReason.NATURAL_END)
+            next_page = await self._resolve_next_page()
+            if next_page is None:
+                return CatalogResult(
+                    tuple(records),
+                    page_number,
+                    CatalogEndReason.NATURAL_END,
+                    tuple(self._fallbacks_used),
+                )
             if page_number == page_limit:
-                return CatalogResult(tuple(records), page_number, CatalogEndReason.PAGE_LIMIT)
+                return CatalogResult(
+                    tuple(records),
+                    page_number,
+                    CatalogEndReason.PAGE_LIMIT,
+                    tuple(self._fallbacks_used),
+                )
 
             self._last_error_response = None
             try:
@@ -133,6 +141,56 @@ class CatalogAdapter:
                     "catalog next-page control is not actionable"
                 ) from error
             page_number += 1
+
+    async def _resolve_next_page(self) -> Locator | None:
+        primary = self._page.get_by_test_id(self._selectors.next_page)
+        try:
+            await self._page.wait_for_function(
+                "([test_id]) => Array.from(document.querySelectorAll('[data-testid]')).some("
+                "element => element.dataset.testid === test_id) || "
+                "Array.from(document.querySelectorAll('button')).some(button => "
+                "button.getAttribute('aria-label') === 'Next page' || "
+                "button.innerText.trim() === 'Next page')",
+                arg=[self._selectors.next_page],
+                timeout=self._selector_timeout_ms,
+            )
+        except PlaywrightTimeoutError:
+            pass
+        count = await primary.count()
+        if count > 1:
+            raise ExtractionContractError(
+                "catalog next-page control is ambiguous: multiple markers"
+            )
+
+        if count == 1:
+            control = primary
+        else:
+            semantic = self._page.get_by_role(
+                "button", name="Next page", exact=True, include_hidden=True
+            )
+            semantic_count = await semantic.count()
+            if semantic_count > 1:
+                raise ExtractionContractError(
+                    "catalog next-page control is ambiguous: multiple semantic buttons"
+                )
+            if semantic_count == 0:
+                if await self._page.locator("nav button").count():
+                    raise ExtractionContractError(
+                        "catalog next-page control is missing its required marker"
+                    )
+                return None
+            control = semantic
+            self._record_fallback("next_page:role=button[name='Next page']")
+
+        if not await control.is_visible():
+            raise ExtractionContractError("catalog next-page control is hidden")
+        if not await control.is_enabled():
+            raise ExtractionContractError("catalog next-page control is disabled")
+        return control
+
+    def _record_fallback(self, fallback: str) -> None:
+        if fallback not in self._fallbacks_used:
+            self._fallbacks_used.append(fallback)
 
     async def _wait_for_page(self, page_number: int) -> None:
         while True:
@@ -235,9 +293,7 @@ class CatalogAdapter:
 
     async def _read_records(self) -> list[CatalogRecord]:
         catalog = self._page.get_by_test_id(self._selectors.catalog)
-        items = catalog.get_by_test_id(self._selectors.item)
-        if await items.count() == 0 and await catalog.locator(":scope > *").count() > 0:
-            raise ExtractionContractError("catalog contains items without the required item marker")
+        items = await self._resolve_items(catalog)
         records: list[CatalogRecord] = []
         for index in range(await items.count()):
             item = items.nth(index)
@@ -255,10 +311,28 @@ class CatalogAdapter:
             records.append(CatalogRecord(item_id, name, price, self._page.url))
         return records
 
+    async def _resolve_items(self, catalog: Locator) -> Locator:
+        items = catalog.get_by_test_id(self._selectors.item)
+        if await items.count():
+            return items
+
+        semantic = catalog.locator(f":scope > [{self._selectors.item_id_attribute}]")
+        if await semantic.count():
+            self._record_fallback(f"item:[{self._selectors.item_id_attribute}]")
+            return semantic
+        if await catalog.locator(":scope > *").count():
+            raise ExtractionContractError("catalog contains items without the required item marker")
+        return items
+
     async def _required_text(self, item: Locator, test_id: str, label: str) -> str:
         locator = item.get_by_test_id(test_id)
-        if await locator.count() != 1:
+        count = await locator.count()
+        if count == 0:
             raise ExtractionContractError(f"catalog item is missing its {label} element")
+        if count > 1:
+            raise ExtractionContractError(f"catalog item has ambiguous {label} elements")
+        if not await locator.is_visible():
+            raise ExtractionContractError(f"catalog item {label} element is hidden")
         return (await locator.inner_text()).strip()
 
 

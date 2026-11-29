@@ -169,6 +169,7 @@ def _summary(
     item_count: int = 0,
     end_reason: str | None = None,
     error: str | None = None,
+    selector_fallbacks: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     return {
         "job_id": job.job_id,
@@ -180,6 +181,7 @@ def _summary(
         "end_reason": end_reason,
         "database": str(database),
         "error": error,
+        "selector_fallbacks": list(selector_fallbacks),
     }
 
 
@@ -189,6 +191,7 @@ async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | Non
     created = False
     outcome = JobOutcome.FAILED
     end_reason: str | None = None
+    selector_fallbacks: tuple[str, ...] = ()
     error_message: str | None = None
     exit_code = _EXECUTION_FAILURE
 
@@ -198,7 +201,7 @@ async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | Non
         created = True
         await store.set_job_state(job.job_id, JobState.RUNNING)
 
-        async def collect_browser_job() -> str:
+        async def collect_browser_job() -> tuple[str, tuple[str, ...]]:
             async with BrowserManager() as browser:
                 async with browser.open_job() as browser_job:
                     response = await browser_job.page.goto(job.target_url)
@@ -232,10 +235,10 @@ async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | Non
                         selectors=options.selectors,
                         on_authentication_required=authenticator.authenticate_if_required,
                     ).extract(page_limit=job.page_limit, on_page=persist_page)
-                    return result.end_reason.value
+                    return result.end_reason.value, result.fallbacks_used
             raise AssertionError("browser job exited without a collection result")
 
-        end_reason = await RetryPolicy(
+        end_reason, selector_fallbacks = await RetryPolicy(
             options.worker.retry,
             job_timeout_seconds=options.worker.job_timeout_seconds,
             operation_timeout_seconds=options.worker.operation_timeout_seconds,
@@ -285,6 +288,7 @@ async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | Non
             item_count=item_count,
             end_reason=end_reason,
             error=error_message,
+            selector_fallbacks=selector_fallbacks,
         ),
         error_message,
     )
@@ -304,6 +308,9 @@ def _write_output(
     print(f"Outcome: {summary['outcome']}")
     print(f"Committed pages: {summary['pages_committed']}")
     print(f"Persisted items: {summary['item_count']}")
+    selector_fallbacks = summary.get("selector_fallbacks", [])
+    if selector_fallbacks:
+        print(f"Selector fallbacks: {', '.join(selector_fallbacks)}")
     print(f"Database: {summary['database']}")
 
 

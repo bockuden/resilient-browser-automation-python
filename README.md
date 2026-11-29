@@ -170,7 +170,12 @@ the next-page button instead of fixed delays. A valid end of catalog and a
 configured page limit have different `CatalogEndReason` values. Loading errors
 raise `TransientTargetError`; missing or ambiguous item and pagination
 structure raises `ExtractionContractError` instead of returning partial empty
-output as success.
+output as success. If a configured test ID is unavailable, it can identify an
+item through its stable ID attribute or the next-page control through its
+accessible button name. Hidden, disabled, and ambiguous controls fail
+explicitly. `CatalogResult.fallbacks_used` and the CLI summary record each
+fallback used during extraction. Delayed controls are awaited for the bounded
+`selector_timeout_ms` interval (1 second by default).
 
 ```python
 from resilient_browser_automation import BrowserManager, CatalogAdapter
@@ -186,9 +191,8 @@ async with BrowserManager() as browser:
         print(result.end_reason, result.pages_collected)
 ```
 
-The adapter currently follows the Test Stand's `data-testid` contract
-(`catalog`, `catalog-item`, `item-name`, `item-price`, and `next-page`).
-Target-specific selector configuration is a separate roadmap item.
+The adapter accepts configurable test IDs for target pages while keeping
+Test Stand scenario controls in the integration tests.
 
 ## SQLite persistence
 
