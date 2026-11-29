@@ -53,6 +53,20 @@ def test_invalid_command_input_has_a_distinct_exit_code(
     assert main(["run", "--url", "https://catalog.example", "--catalog-testid", " "]) == 64
     assert "catalog selector values must not be empty" in capsys.readouterr().err
 
+    assert (
+        main(
+            [
+                "run",
+                "--url",
+                "https://catalog.example",
+                "--item-id-attribute",
+                "data-[invalid]",
+            ]
+        )
+        == 64
+    )
+    assert "valid HTML attribute name" in capsys.readouterr().err
+
 
 @pytest.mark.parametrize(
     ("cancel", "expected_code", "expected_outcome", "expected_state"),
@@ -138,6 +152,7 @@ def test_human_diagnostics_are_separate_from_machine_output(
         "end_reason": None,
         "database": "data.sqlite3",
         "error": "target unavailable",
+        "selector_fallbacks": ["next_page:role=button[name='Next page']"],
     }
 
     _write_output("json", summary, "target unavailable")
@@ -149,5 +164,6 @@ def test_human_diagnostics_are_separate_from_machine_output(
     human_output = capsys.readouterr()
     assert "Outcome: failed" in human_output.out
     assert "Committed pages: 2" in human_output.out
+    assert "Selector fallbacks: next_page:role=button[name='Next page']" in human_output.out
     assert not human_output.out.startswith("{")
     assert human_output.err == "error: target unavailable\n"
