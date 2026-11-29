@@ -125,7 +125,11 @@ def test_catalog_loading_failure_is_not_successful_empty_output(test_run: RunCon
     asyncio.run(run())
 
 
-def test_catalog_missing_item_marker_is_an_extraction_error(test_run: RunContext) -> None:
+@pytest.mark.parametrize("mode", ["changed", "missing"])
+def test_catalog_item_selector_change_uses_stable_id_fallback(
+    test_run: RunContext,
+    mode: str,
+) -> None:
     async def run() -> None:
         async with BrowserManager() as manager:
             async with manager.open_job() as job:
@@ -133,19 +137,28 @@ def test_catalog_missing_item_marker_is_an_extraction_error(test_run: RunContext
                     test_run.scenario_url(
                         "selector-failure",
                         selector_failure_target="item",
-                        selector_failure_mode="missing",
+                        selector_failure_mode=mode,
                         selector_failure_page=1,
                     )
                 )
                 assert response is not None and response.status == 200
 
-                with pytest.raises(ExtractionContractError, match="item marker"):
-                    await CatalogAdapter(job.page).extract(page_limit=1)
+                result = await CatalogAdapter(job.page).extract(page_limit=1)
+
+        assert result.end_reason is CatalogEndReason.PAGE_LIMIT
+        assert [record.item_id for record in result.records] == [
+            f"item-{item_id:03d}" for item_id in range(1, 6)
+        ]
+        assert result.fallbacks_used == ("item:[data-item-id]",)
 
     asyncio.run(run())
 
 
-def test_catalog_missing_next_page_marker_is_not_natural_end(test_run: RunContext) -> None:
+@pytest.mark.parametrize("mode", ["changed", "missing"])
+def test_catalog_next_page_selector_change_uses_accessible_button(
+    test_run: RunContext,
+    mode: str,
+) -> None:
     async def run() -> None:
         async with BrowserManager() as manager:
             async with manager.open_job() as job:
@@ -154,13 +167,90 @@ def test_catalog_missing_next_page_marker_is_not_natural_end(test_run: RunContex
                         "selector-failure",
                         total_pages=3,
                         selector_failure_target="next_page",
-                        selector_failure_mode="missing",
+                        selector_failure_mode=mode,
                         selector_failure_page=1,
                     )
                 )
                 assert response is not None and response.status == 200
 
-                with pytest.raises(ExtractionContractError, match="next-page control"):
+                result = await CatalogAdapter(job.page).extract(page_limit=3)
+
+        assert result.pages_collected == 3
+        assert [record.item_id for record in result.records] == [
+            f"item-{item_id:03d}" for item_id in range(1, 16)
+        ]
+        assert result.fallbacks_used == ("next_page:role=button[name='Next page']",)
+
+    asyncio.run(run())
+
+
+def test_catalog_waits_for_a_delayed_next_page_control(test_run: RunContext) -> None:
+    async def run() -> None:
+        async with BrowserManager() as manager:
+            async with manager.open_job() as job:
+                response = await job.page.goto(
+                    test_run.scenario_url(
+                        "selector-failure",
+                        total_pages=2,
+                        selector_failure_target="next_page",
+                        selector_failure_mode="delayed",
+                        selector_failure_page=1,
+                        selector_failure_delay_ms=750,
+                    )
+                )
+                assert response is not None and response.status == 200
+
+                result = await CatalogAdapter(job.page).extract(page_limit=2)
+
+        assert result.pages_collected == 2
+        assert [record.item_id for record in result.records] == [
+            f"item-{item_id:03d}" for item_id in range(1, 11)
+        ]
+        assert result.fallbacks_used == ()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [("hidden", "hidden"), ("disabled", "disabled"), ("multiple", "ambiguous")],
+)
+def test_catalog_rejects_unsafe_next_page_controls(
+    test_run: RunContext,
+    mode: str,
+    message: str,
+) -> None:
+    async def run() -> None:
+        async with BrowserManager() as manager:
+            async with manager.open_job() as job:
+                response = await job.page.goto(
+                    test_run.scenario_url(
+                        "selector-failure",
+                        total_pages=3,
+                        selector_failure_target="next_page",
+                        selector_failure_mode=mode,
+                        selector_failure_page=1,
+                    )
+                )
+                assert response is not None and response.status == 200
+
+                with pytest.raises(ExtractionContractError, match=message):
                     await CatalogAdapter(job.page).extract(page_limit=3)
+
+    asyncio.run(run())
+
+
+def test_catalog_missing_required_field_is_not_an_empty_record(test_run: RunContext) -> None:
+    async def run() -> None:
+        async with BrowserManager() as manager:
+            async with manager.open_job() as job:
+                response = await job.page.goto(test_run.scenario_url("success", total_pages=1))
+                assert response is not None and response.status == 200
+                await job.page.get_by_test_id("item-price").first.evaluate(
+                    "element => element.remove()"
+                )
+
+                with pytest.raises(ExtractionContractError, match="missing its price element"):
+                    await CatalogAdapter(job.page).extract(page_limit=1)
 
     asyncio.run(run())
