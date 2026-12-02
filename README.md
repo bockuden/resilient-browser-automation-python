@@ -177,6 +177,17 @@ explicitly. `CatalogResult.fallbacks_used` and the CLI summary record each
 fallback used during extraction. Delayed controls are awaited for the bounded
 `selector_timeout_ms` interval (1 second by default).
 
+A page must reach its success state and every rendered item must have a
+nonblank stable ID and name plus a finite, nonnegative decimal price written
+without grouping separators or exponent notation. An empty catalog is valid
+when the page reports success and has neither items nor a next-page control.
+Identical duplicate IDs within one page are collapsed; conflicting values for
+the same ID on that page fail extraction. Across pages, records follow the
+SQLite policy: the later successfully committed page replaces earlier values
+for the same `(job_id, item_id)`. The adapter validates every item on a page
+before invoking the page-commit callback, so a malformed row cannot advance its
+checkpoint or be hidden by a duplicate ID.
+
 ```python
 from resilient_browser_automation import BrowserManager, CatalogAdapter
 

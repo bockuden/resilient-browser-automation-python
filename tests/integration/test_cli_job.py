@@ -12,6 +12,7 @@ from urllib.request import urlopen
 
 import pytest
 
+from resilient_browser_automation import CatalogRecord
 from resilient_browser_automation.storage import JobState, SQLiteStore
 from resilient_browser_automation.test_runs import TestRun as RunContext
 
@@ -112,11 +113,58 @@ def test_cli_runs_catalog_and_persists_records(test_run: RunContext) -> None:
         assert tuple(record.item_id for record in records) == tuple(
             f"item-{number:03}" for number in range(1, 11)
         )
-        assert records[0].name == "Catalog item 1"
-        assert records[0].price == Decimal("1.99")
-        assert records[0].source_url == scenario_url
+        assert records == tuple(
+            CatalogRecord(
+                item_id=f"item-{number:03}",
+                name=f"Catalog item {number}",
+                price=Decimal(f"{number}.99"),
+                source_url=scenario_url,
+            )
+            for number in range(1, 11)
+        )
 
     asyncio.run(assert_persisted_results())
+
+
+def test_cli_persists_cross_page_duplicates_by_stable_id(test_run: RunContext) -> None:
+    database = test_run.storage_dir / "duplicates.sqlite3"
+    scenario_url = test_run.scenario_url("duplicates", total_pages=3)
+    arguments = [
+        "run",
+        "--url",
+        scenario_url,
+        "--job-id",
+        "cross-page-duplicates",
+        "--database",
+        str(database),
+        "--page-limit",
+        "3",
+        "--output-format",
+        "json",
+    ]
+    result = _run_cli(arguments)
+    command = [sys.executable, "-m", "resilient_browser_automation", *arguments]
+    details = _failure_details(command, result)
+
+    assert result.returncode == 0, details
+    summary = json.loads(result.stdout)
+    assert summary["checkpoint_page"] == 3, details
+    assert summary["item_count"] == 13, details
+
+    async def assert_persisted_records() -> None:
+        records = await SQLiteStore(database).get_records("cross-page-duplicates")
+        expected_numbers = (*range(1, 6), *range(7, 11), *range(12, 16))
+        assert records == tuple(
+            CatalogRecord(
+                item_id=f"item-{number:03d}",
+                name=f"Catalog item {number}",
+                price=Decimal(f"{number}.99"),
+                source_url=scenario_url,
+            )
+            for number in expected_numbers
+        )
+
+    asyncio.run(assert_persisted_records())
 
 
 def test_cli_summary_records_selector_fallbacks(test_run: RunContext) -> None:
