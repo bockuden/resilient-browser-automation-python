@@ -410,3 +410,45 @@ def test_successful_empty_catalog_is_a_valid_natural_end() -> None:
         assert result.end_reason is CatalogEndReason.NATURAL_END
 
     asyncio.run(run())
+
+
+def test_page_number_mismatch_is_rejected_before_checkpoint_commit(test_run: RunContext) -> None:
+    async def run() -> None:
+        database = test_run.storage_dir / "page-mismatch.sqlite3"
+        target_url = test_run.scenario_url("success", total_pages=2)
+        job_id = "page-mismatch"
+        store = SQLiteStore(database)
+        await store.initialize()
+        await store.create_job(
+            JobSpec(
+                job_id=job_id,
+                target=TargetConfig(name="test-catalog", base_url=test_run.base_url),
+                target_url=target_url,
+                page_limit=2,
+            )
+        )
+
+        async with BrowserManager() as manager:
+            async with manager.open_job() as job:
+                response = await job.page.goto(target_url)
+                assert response is not None and response.status == 200
+                await job.page.get_by_role("status").evaluate(
+                    "element => element.textContent = 'Page 2 loaded'"
+                )
+
+                async def commit_page(
+                    page_number: int,
+                    records: tuple[CatalogRecord, ...],
+                ) -> None:
+                    await store.save_page(job_id, page_number, records)
+
+                with pytest.raises(TransientTargetError, match="page 1 did not become ready"):
+                    await CatalogAdapter(job.page, readiness_timeout_ms=100).extract(
+                        page_limit=2,
+                        on_page=commit_page,
+                    )
+
+        assert await store.get_checkpoint(job_id) == 0
+        assert await store.get_records(job_id) == ()
+
+    asyncio.run(run())
