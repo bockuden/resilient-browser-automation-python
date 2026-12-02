@@ -12,9 +12,14 @@ from resilient_browser_automation import (
     BrowserManager,
     CatalogAdapter,
     CatalogEndReason,
+    CatalogRecord,
     ExtractionContractError,
+    JobSpec,
+    SQLiteStore,
+    TargetConfig,
     TransientTargetError,
 )
+from resilient_browser_automation.storage import JobState
 from resilient_browser_automation.test_runs import TestRun as RunContext
 
 pytestmark = pytest.mark.integration
@@ -252,5 +257,156 @@ def test_catalog_missing_required_field_is_not_an_empty_record(test_run: RunCont
 
                 with pytest.raises(ExtractionContractError, match="missing its price element"):
                     await CatalogAdapter(job.page).extract(page_limit=1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value", "message"),
+    [
+        ("id", "  ", "invalid stable ID"),
+        ("name", "  ", "empty name value"),
+        ("price", "NaN", "invalid price representation"),
+        ("price", "-1.25", "invalid price representation"),
+        ("price", "1e3", "invalid price representation"),
+    ],
+)
+def test_catalog_rejects_malformed_required_values(
+    test_run: RunContext,
+    field: str,
+    bad_value: str,
+    message: str,
+) -> None:
+    async def run() -> None:
+        async with BrowserManager() as manager:
+            async with manager.open_job() as job:
+                response = await job.page.goto(test_run.scenario_url("success", total_pages=1))
+                assert response is not None and response.status == 200
+                if field == "id":
+                    await job.page.get_by_test_id("catalog-item").first.evaluate(
+                        "(element, value) => element.setAttribute('data-item-id', value)", bad_value
+                    )
+                else:
+                    test_id = "item-name" if field == "name" else "item-price"
+                    await job.page.get_by_test_id(test_id).first.evaluate(
+                        "(element, value) => element.textContent = value", bad_value
+                    )
+
+                with pytest.raises(ExtractionContractError, match=message):
+                    await CatalogAdapter(job.page).extract(page_limit=1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_catalog_same_page_duplicates_are_checked_before_commit(
+    test_run: RunContext,
+    conflicting: bool,
+) -> None:
+    async def run() -> None:
+        async with BrowserManager() as manager:
+            async with manager.open_job() as job:
+                response = await job.page.goto(test_run.scenario_url("success", total_pages=1))
+                assert response is not None and response.status == 200
+                await job.page.get_by_test_id("catalog-item").first.evaluate(
+                    "(element, conflicting) => { const copy = element.cloneNode(true); "
+                    "if (conflicting) copy.querySelector("
+                    "'[data-testid=item-name]').textContent = 'Conflict'; "
+                    "element.parentElement.append(copy); }",
+                    conflicting,
+                )
+
+                if conflicting:
+                    with pytest.raises(ExtractionContractError, match="conflicting records"):
+                        await CatalogAdapter(job.page).extract(page_limit=1)
+                    return
+                result = await CatalogAdapter(job.page).extract(page_limit=1)
+
+        assert len(result.records) == 5
+        assert len({record.item_id for record in result.records}) == 5
+
+    asyncio.run(run())
+
+
+def test_invalid_page_does_not_advance_checkpoint_or_persist_partial_rows(
+    test_run: RunContext,
+) -> None:
+    async def run() -> None:
+        database = test_run.storage_dir / "invalid-page.sqlite3"
+        target_url = test_run.scenario_url("duplicates", total_pages=2)
+        job_id = "invalid-second-page"
+        store = SQLiteStore(database)
+        await store.initialize()
+        await store.create_job(
+            JobSpec(
+                job_id=job_id,
+                target=TargetConfig(name="test-catalog", base_url=test_run.base_url),
+                target_url=target_url,
+                page_limit=2,
+            )
+        )
+        await store.set_job_state(job_id, JobState.RUNNING)
+
+        async with BrowserManager() as manager:
+            async with manager.open_job() as job:
+                await job.page.add_init_script(
+                    """(() => {
+                      const originalFetch = window.fetch.bind(window);
+                      window.fetch = async (...args) => {
+                        const response = await originalFetch(...args);
+                        const requestUrl = new URL(
+                          args[0] instanceof Request ? args[0].url : String(args[0]),
+                          window.location.href,
+                        );
+                        if (
+                          requestUrl.pathname === '/api/catalog' &&
+                          requestUrl.searchParams.get('page') === '2'
+                        ) {
+                          const payload = await response.clone().json();
+                          payload.items[0].price = -1.25;
+                          return new Response(JSON.stringify(payload), {
+                            status: response.status,
+                            headers: { 'content-type': 'application/json' },
+                          });
+                        }
+                        return response;
+                      };
+                    })()"""
+                )
+                response = await job.page.goto(target_url)
+                assert response is not None and response.status == 200
+
+                async def commit_page(
+                    page_number: int,
+                    records: tuple[CatalogRecord, ...],
+                ) -> None:
+                    await store.save_page(job_id, page_number, records)
+
+                with pytest.raises(ExtractionContractError, match="invalid price representation"):
+                    await CatalogAdapter(job.page).extract(page_limit=2, on_page=commit_page)
+
+        assert await store.get_checkpoint(job_id) == 1
+        records = await store.get_records(job_id)
+        assert tuple(record.item_id for record in records) == tuple(
+            f"item-{item_id:03d}" for item_id in range(1, 6)
+        )
+        assert len(records) == 5
+
+    asyncio.run(run())
+
+
+def test_successful_empty_catalog_is_a_valid_natural_end() -> None:
+    async def run() -> None:
+        async with BrowserManager() as manager:
+            async with manager.open_job() as job:
+                await job.page.set_content(
+                    '<p role="status" data-state="success">Page 1 loaded</p>'
+                    '<section data-testid="catalog"></section><nav></nav>'
+                )
+                result = await CatalogAdapter(job.page).extract(page_limit=5)
+
+        assert result.records == ()
+        assert result.pages_collected == 1
+        assert result.end_reason is CatalogEndReason.NATURAL_END
 
     asyncio.run(run())

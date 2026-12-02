@@ -300,8 +300,12 @@ class CatalogAdapter:
             item_id = await item.get_attribute(self._selectors.item_id_attribute)
             name = await self._required_text(item, self._selectors.item_name, "name")
             raw_price = await self._required_text(item, self._selectors.item_price, "price")
-            if not item_id or not name:
-                raise ExtractionContractError("catalog item is missing its ID or name")
+            if item_id is None or not item_id.strip() or item_id != item_id.strip():
+                raise ExtractionContractError("catalog item has an invalid stable ID")
+            if not name:
+                raise ExtractionContractError("catalog item is missing its name")
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw_price):
+                raise ExtractionContractError("catalog item has an invalid price representation")
             try:
                 price = Decimal(raw_price)
             except InvalidOperation as error:
@@ -309,7 +313,22 @@ class CatalogAdapter:
             if not price.is_finite():
                 raise ExtractionContractError("catalog item has an invalid price")
             records.append(CatalogRecord(item_id, name, price, self._page.url))
-        return records
+        return self._deduplicate_page_records(records)
+
+    @staticmethod
+    def _deduplicate_page_records(records: list[CatalogRecord]) -> list[CatalogRecord]:
+        unique: list[CatalogRecord] = []
+        by_id: dict[str, CatalogRecord] = {}
+        for record in records:
+            previous = by_id.get(record.item_id)
+            if previous is None:
+                by_id[record.item_id] = record
+                unique.append(record)
+            elif previous != record:
+                raise ExtractionContractError(
+                    f"catalog page contains conflicting records for item ID {record.item_id!r}"
+                )
+        return unique
 
     async def _resolve_items(self, catalog: Locator) -> Locator:
         items = catalog.get_by_test_id(self._selectors.item)
@@ -331,9 +350,12 @@ class CatalogAdapter:
             raise ExtractionContractError(f"catalog item is missing its {label} element")
         if count > 1:
             raise ExtractionContractError(f"catalog item has ambiguous {label} elements")
+        value = (await locator.inner_text()).strip()
+        if not value:
+            raise ExtractionContractError(f"catalog item has an empty {label} value")
         if not await locator.is_visible():
             raise ExtractionContractError(f"catalog item {label} element is hidden")
-        return (await locator.inner_text()).strip()
+        return value
 
 
 def _is_login_page(url: str) -> bool:
