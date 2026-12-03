@@ -337,6 +337,154 @@ def test_cli_reauthenticates_and_resumes_expired_catalog_session(test_run: RunCo
     asyncio.run(assert_resumed_records())
 
 
+def test_cli_resumes_failed_page_without_refetching_committed_pages(
+    test_run: RunContext,
+) -> None:
+    database = test_run.storage_dir / "checkpoint-resume.sqlite3"
+    job_id = "checkpoint-resume"
+    target_url = test_run.scenario_url("resume", fail_page=3, total_pages=4)
+    common = [
+        "run",
+        "--url",
+        target_url,
+        "--job-id",
+        job_id,
+        "--database",
+        str(database),
+        "--page-limit",
+        "4",
+        "--retry-max-attempts",
+        "1",
+        "--output-format",
+        "json",
+    ]
+
+    first = _run_cli(common)
+    first_details = _failure_details(
+        [sys.executable, "-m", "resilient_browser_automation", *common], first
+    )
+    assert first.returncode == 1, first_details
+    first_summary = json.loads(first.stdout)
+    assert first_summary["checkpoint_page"] == 2, first_details
+    assert first_summary["item_count"] == 10, first_details
+
+    async def read_committed_records() -> tuple[CatalogRecord, ...]:
+        store = SQLiteStore(database)
+        job = await store.get_job(job_id)
+        records = await store.get_records(job_id)
+        assert job is not None and job.state is JobState.FAILED
+        assert job.checkpoint_page == 2
+        return records
+
+    original_records = asyncio.run(read_committed_records())
+    resumed_arguments = [
+        *common[:2],
+        test_run.scenario_url("success", total_pages=4),
+        *common[3:],
+        "--resume",
+        "--resume-page-parameter",
+        "resume_page",
+        "--resume-drop-query-parameter",
+        "fail_page",
+        "--resume-allow-query-change",
+        "scenario",
+    ]
+    resumed = _run_cli(resumed_arguments)
+    resumed_details = _failure_details(
+        [sys.executable, "-m", "resilient_browser_automation", *resumed_arguments], resumed
+    )
+    assert resumed.returncode == 0, resumed_details
+    summary = json.loads(resumed.stdout)
+    assert summary["outcome"] == "completed", resumed_details
+    assert summary["checkpoint_page"] == 4, resumed_details
+    assert summary["item_count"] == 20, resumed_details
+
+    async def assert_complete_dataset() -> None:
+        store = SQLiteStore(database)
+        job = await store.get_job(job_id)
+        records = await store.get_records(job_id)
+        assert job is not None and job.state is JobState.COMPLETED
+        assert job.checkpoint_page == 4
+        assert len(records) == 20
+        assert tuple(record.item_id for record in records) == tuple(
+            f"item-{number:03}" for number in range(1, 21)
+        )
+        assert records[:10] == original_records
+        assert records[10:] == tuple(
+            CatalogRecord(
+                item_id=f"item-{number:03}",
+                name=f"Catalog item {number}",
+                price=Decimal(f"{number}.99"),
+                source_url=records[number - 1].source_url,
+            )
+            for number in range(11, 21)
+        )
+
+    asyncio.run(assert_complete_dataset())
+
+    # These inspection calls return attempt 1 only when resume did not load pages 1 or 2.
+    for page_number in (1, 2):
+        api_url = test_run.scenario_api_url("success", page=page_number, total_pages=4)
+        with urlopen(api_url, timeout=5) as response:
+            page = json.loads(response.read())
+        assert page["attempt"] == 1
+
+
+def test_cli_recovers_when_final_page_was_committed_before_job_status(
+    test_run: RunContext,
+) -> None:
+    database = test_run.storage_dir / "finalization-recovery.sqlite3"
+    job_id = "finalization-recovery"
+    arguments = [
+        "run",
+        "--url",
+        test_run.scenario_url("success", total_pages=3),
+        "--job-id",
+        job_id,
+        "--database",
+        str(database),
+        "--page-limit",
+        "3",
+        "--output-format",
+        "json",
+    ]
+    first = _run_cli(arguments)
+    details = _failure_details(
+        [sys.executable, "-m", "resilient_browser_automation", *arguments], first
+    )
+    assert first.returncode == 0, details
+
+    async def simulate_interrupted_finalization() -> None:
+        store = SQLiteStore(database)
+        await store.set_job_state(job_id, JobState.RUNNING)
+        job = await store.get_job(job_id)
+        records = await store.get_records(job_id)
+        assert job is not None and job.checkpoint_page == 3
+        assert len(records) == 15
+
+    asyncio.run(simulate_interrupted_finalization())
+    resumed_arguments = [
+        *arguments,
+        "--resume",
+        "--resume-page-parameter",
+        "resume_page",
+    ]
+    resumed = _run_cli(resumed_arguments)
+    resumed_details = _failure_details(
+        [sys.executable, "-m", "resilient_browser_automation", *resumed_arguments], resumed
+    )
+    assert resumed.returncode == 0, resumed_details
+    summary = json.loads(resumed.stdout)
+    assert summary["outcome"] == "completed", resumed_details
+    assert summary["checkpoint_page"] == 3, resumed_details
+    assert summary["item_count"] == 15, resumed_details
+
+    api_url = test_run.scenario_api_url("success", page=1, total_pages=3)
+    with urlopen(api_url, timeout=5) as response:
+        page = json.loads(response.read())
+    assert page["attempt"] == 2
+
+
 @pytest.mark.parametrize(
     ("scenario", "parameters"),
     [
