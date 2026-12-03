@@ -69,6 +69,13 @@ class SQLiteStore:
 
         await asyncio.to_thread(self._set_job_state, job_id, state)
 
+    async def update_page_limit(self, job_id: str, page_limit: int) -> None:
+        """Raise a job's page limit before continuing its checkpoint."""
+
+        if isinstance(page_limit, bool) or not isinstance(page_limit, int) or page_limit <= 0:
+            raise ValueError("page_limit must be a positive integer")
+        await asyncio.to_thread(self._update_page_limit, job_id, page_limit)
+
     async def save_page(
         self, job_id: str, page_number: int, records: tuple[CatalogRecord, ...]
     ) -> None:
@@ -177,6 +184,22 @@ class SQLiteStore:
                     raise StorageError(f"job {job_id!r} does not exist")
         except sqlite3.Error as error:
             raise StorageError(f"could not update job {job_id!r}") from error
+
+    def _update_page_limit(self, job_id: str, page_limit: int) -> None:
+        try:
+            with self._connect() as connection:
+                cursor = connection.execute(
+                    "UPDATE jobs SET page_limit = ?, updated_at = ? "
+                    "WHERE job_id = ? AND state != ? AND checkpoint_page <= ?",
+                    (page_limit, _utc_now(), job_id, JobState.COMPLETED.value, page_limit),
+                )
+                if cursor.rowcount != 1:
+                    raise StorageError(
+                        f"cannot update page limit for job {job_id!r}; "
+                        "job is missing, complete, or checkpoint exceeds the requested limit"
+                    )
+        except sqlite3.Error as error:
+            raise StorageError(f"could not update page limit for job {job_id!r}") from error
 
     def _save_page(self, job_id: str, page_number: int, records: tuple[CatalogRecord, ...]) -> None:
         try:

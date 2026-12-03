@@ -326,6 +326,60 @@ The default selector test IDs match the Test Stand. Supply
 `--catalog-testid`, `--item-testid`, `--item-id-attribute`, `--name-testid`,
 `--price-testid`, and `--next-page-testid` to use another target's markup.
 
+### Resume a job
+
+Pass the same job ID, database, target name, and target URL with `--resume` to
+continue after a failed, cancelled, running, or incomplete execution:
+
+```powershell
+uv run --locked resilient-browser-automation run `
+  --url "https://example.com/catalog" `
+  --job-id "catalog-2026-11-20" `
+  --database "data/catalog.sqlite3" `
+  --resume `
+  --page-limit 30 `
+  --output-format json
+```
+
+The worker loads the durable checkpoint before opening the browser and starts
+at the following page. The page limit is absolute; omit it to keep the stored
+limit or raise it to continue a job that previously stopped at its limit.
+Completed jobs, unknown job IDs, target mismatches, and limits below the
+checkpoint are rejected. Keep the original target URL and selector settings
+unless a target-specific recovery parameter is explicitly configured.
+
+Targets with a direct page-addressing query parameter can avoid loading earlier
+pages. For example, the Test Stand supports `resume_page`:
+
+After a run used `scenario=resume` and failed on `fail_page=3`, the same run ID
+can continue against `scenario=success` as shown here. Keep the original job ID
+and database; explicitly authorize only the controlled query changes.
+
+```powershell
+uv run --locked resilient-browser-automation run `
+  --url "http://127.0.0.1:8080/catalog?scenario=success&run_id=demo&total_pages=4" `
+  --job-id "catalog-2026-11-20" `
+  --database "data/catalog.sqlite3" `
+  --resume `
+  --resume-page-parameter resume_page `
+  --resume-drop-query-parameter fail_page `
+  --resume-allow-query-change scenario `
+  --page-limit 4 `
+  --output-format json
+```
+
+Dropping a query parameter or allowing one to change is an explicit
+target-specific change: every other URL component and query parameter must
+match the stored job. Dropped parameters are omitted from browser navigation;
+allowed changes use the value supplied by the resume URL. The direct page
+parameter is generated from the checkpoint and is not persisted as target
+identity. On targets without a direct page parameter, the adapter clicks
+through committed pages to restore browser state; those navigation requests
+may be repeated, but their records and checkpoints are not written again.
+When the checkpoint is already at the final page, resume probes the following
+page without committing it so a process interrupted between the final page
+transaction and the completed state can safely finalize.
+
 ### Start the integration Test Stand
 
 Docker must be running. The harness starts the released Test Stand `1.2.0`

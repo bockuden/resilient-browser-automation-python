@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Never
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 from resilient_browser_automation import __version__
@@ -55,6 +55,11 @@ class _RunOptions:
     output_format: str
     worker: WorkerConfig
     max_login_attempts: int
+    resume: bool
+    requested_page_limit: int | None
+    resume_page_parameter: str | None
+    resume_drop_query_parameters: tuple[str, ...]
+    resume_allow_query_changes: tuple[str, ...]
 
 
 def _positive_integer(value: str) -> int:
@@ -91,7 +96,26 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--job-id", help="stable job identity (generated when omitted)")
     run.add_argument("--target-name", default="catalog", help="short target label")
     run.add_argument("--database", type=Path, default=Path("automation.sqlite3"))
-    run.add_argument("--page-limit", type=_positive_integer, default=20)
+    run.add_argument("--page-limit", type=_positive_integer)
+    run.add_argument(
+        "--resume", action="store_true", help="continue an existing job from its SQLite checkpoint"
+    )
+    run.add_argument(
+        "--resume-page-parameter",
+        help="target query parameter that directly loads the next page (for example resume_page)",
+    )
+    run.add_argument(
+        "--resume-drop-query-parameter",
+        action="append",
+        default=[],
+        help="explicitly omit a target query parameter when resuming; repeat as needed",
+    )
+    run.add_argument(
+        "--resume-allow-query-change",
+        action="append",
+        default=[],
+        help="allow the supplied URL to change this query parameter's value when resuming",
+    )
     run.add_argument("--job-timeout-seconds", type=_positive_float, default=300.0)
     run.add_argument("--operation-timeout-seconds", type=_positive_float, default=30.0)
     run.add_argument("--retry-max-attempts", type=_positive_integer, default=3)
@@ -130,8 +154,18 @@ def _options_from_args(args: argparse.Namespace) -> _RunOptions:
         job_id=args.job_id or str(uuid4()),
         target=target,
         target_url=args.url,
-        page_limit=args.page_limit,
+        page_limit=args.page_limit or 20,
     )
+    if args.resume and not args.job_id:
+        raise ConfigurationError("--resume requires an existing --job-id")
+    if not args.resume and (
+        args.resume_page_parameter
+        or args.resume_drop_query_parameter
+        or args.resume_allow_query_change
+    ):
+        raise ConfigurationError("resume URL options require --resume")
+    if args.resume_page_parameter and not args.resume_page_parameter.strip():
+        raise ConfigurationError("--resume-page-parameter must not be empty")
     selectors = CatalogSelectors(
         catalog=args.catalog_testid,
         item=args.item_testid,
@@ -157,6 +191,11 @@ def _options_from_args(args: argparse.Namespace) -> _RunOptions:
         args.output_format,
         worker,
         args.login_max_attempts,
+        args.resume,
+        args.page_limit,
+        args.resume_page_parameter,
+        tuple(args.resume_drop_query_parameter),
+        tuple(args.resume_allow_query_change),
     )
 
 
@@ -197,14 +236,53 @@ async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | Non
 
     try:
         await store.initialize()
-        await store.create_job(job)
+        checkpoint_page = 0
+        initial_page = 1
+        navigation_url = job.target_url
+        if options.resume:
+            stored_job = await store.get_job(job.job_id)
+            if stored_job is None:
+                raise ConfigurationError(f"cannot resume missing job {job.job_id!r}")
+            ignored_parameters = set(options.resume_drop_query_parameters)
+            ignored_parameters.update(options.resume_allow_query_changes)
+            if stored_job.target_name != job.target.name or _resume_identity(
+                stored_job.target_url, ignored_parameters
+            ) != _resume_identity(job.target_url, ignored_parameters):
+                raise ConfigurationError("resume target does not match the stored job")
+            if stored_job.state is JobState.COMPLETED:
+                raise ConfigurationError(f"job {job.job_id!r} is already completed")
+            checkpoint_page = stored_job.checkpoint_page
+            page_limit = options.requested_page_limit or stored_job.page_limit
+            if page_limit < checkpoint_page:
+                raise ConfigurationError(
+                    "resume page limit cannot be lower than the committed checkpoint"
+                )
+            await store.update_page_limit(job.job_id, page_limit)
+            start_page = checkpoint_page + 1
+            navigation_url = _resume_navigation_url(
+                job.target_url,
+                dropped_parameters=set(options.resume_drop_query_parameters),
+                page_parameter=options.resume_page_parameter,
+                page_number=start_page,
+            )
+            initial_page = start_page if options.resume_page_parameter else 1
+            job = JobSpec(
+                job_id=job.job_id,
+                target=job.target,
+                target_url=stored_job.target_url,
+                page_limit=page_limit,
+            )
+        else:
+            await store.create_job(job)
+            page_limit = job.page_limit
+            start_page = 1
         created = True
         await store.set_job_state(job.job_id, JobState.RUNNING)
 
         async def collect_browser_job() -> tuple[str, tuple[str, ...]]:
             async with BrowserManager() as browser:
                 async with browser.open_job() as browser_job:
-                    response = await browser_job.page.goto(job.target_url)
+                    response = await browser_job.page.goto(navigation_url)
                     authenticator = BrowserAuthenticator(
                         job.target.username,
                         job.target.password,
@@ -234,7 +312,12 @@ async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | Non
                         browser_job.page,
                         selectors=options.selectors,
                         on_authentication_required=authenticator.authenticate_if_required,
-                    ).extract(page_limit=job.page_limit, on_page=persist_page)
+                    ).extract(
+                        page_limit=page_limit,
+                        start_page=start_page,
+                        initial_page=initial_page,
+                        on_page=persist_page,
+                    )
                     return result.end_reason.value, result.fallbacks_used
             raise AssertionError("browser job exited without a collection result")
 
@@ -292,6 +375,36 @@ async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | Non
         ),
         error_message,
     )
+
+
+def _resume_identity(url: str, ignored_parameters: set[str]) -> tuple[object, ...]:
+    parts = urlsplit(url)
+    query = tuple(
+        sorted(
+            (key, value)
+            for key, value in parse_qsl(parts.query, keep_blank_values=True)
+            if key not in ignored_parameters
+        )
+    )
+    return parts.scheme.casefold(), parts.netloc.casefold(), parts.path, query, parts.fragment
+
+
+def _resume_navigation_url(
+    url: str,
+    *,
+    dropped_parameters: set[str],
+    page_parameter: str | None,
+    page_number: int,
+) -> str:
+    parts = urlsplit(url)
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if key not in dropped_parameters and key != page_parameter
+    ]
+    if page_parameter:
+        query.append((page_parameter, str(page_number)))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
 def _write_output(

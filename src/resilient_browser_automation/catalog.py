@@ -102,22 +102,74 @@ class CatalogAdapter:
         self,
         *,
         page_limit: int,
+        start_page: int = 1,
+        initial_page: int = 1,
         on_page: Callable[[int, tuple[CatalogRecord, ...]], Awaitable[None]] | None = None,
     ) -> CatalogResult:
-        """Read each loaded page and follow its next-page control."""
+        """Read pages from a checkpoint, navigating through prior pages as needed.
+
+        ``initial_page`` is the page already loaded by the target URL. When a
+        target supports direct page addressing it can equal ``start_page``;
+        otherwise the adapter clicks through prior pages without re-persisting
+        them.
+        """
 
         if isinstance(page_limit, bool) or not isinstance(page_limit, int) or page_limit <= 0:
             raise ValueError("page_limit must be a positive integer")
+        if (
+            isinstance(start_page, bool)
+            or not isinstance(start_page, int)
+            or start_page <= 0
+            or start_page > page_limit + 1
+        ):
+            raise ValueError("start_page must be no greater than page_limit + 1")
+        if (
+            isinstance(initial_page, bool)
+            or not isinstance(initial_page, int)
+            or initial_page <= 0
+            or initial_page > start_page
+        ):
+            raise ValueError("initial_page must be a positive integer no greater than start_page")
 
         records: list[CatalogRecord] = []
-        page_number = 1
+        page_number = initial_page
         while True:
             await self._wait_for_page(page_number)
+            if page_number < start_page:
+                next_page = await self._resolve_next_page()
+                if next_page is None:
+                    raise ExtractionContractError(
+                        f"catalog ended before the requested resume page {start_page}"
+                    )
+                self._last_error_response = None
+                try:
+                    await next_page.click()
+                except PlaywrightTimeoutError as error:
+                    raise ExtractionContractError(
+                        "catalog next-page control is not actionable"
+                    ) from error
+                page_number += 1
+                continue
+
             page_records = tuple(await self._read_records())
+            next_page = await self._resolve_next_page()
+            if page_number > 1 and not page_records and next_page is None:
+                return CatalogResult(
+                    tuple(records),
+                    page_number - 1,
+                    CatalogEndReason.NATURAL_END,
+                    tuple(self._fallbacks_used),
+                )
+            if page_number > page_limit:
+                return CatalogResult(
+                    tuple(records),
+                    page_limit,
+                    CatalogEndReason.PAGE_LIMIT,
+                    tuple(self._fallbacks_used),
+                )
             records.extend(page_records)
             if on_page is not None:
                 await on_page(page_number, page_records)
-            next_page = await self._resolve_next_page()
             if next_page is None:
                 return CatalogResult(
                     tuple(records),
