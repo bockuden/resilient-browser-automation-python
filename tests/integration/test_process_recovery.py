@@ -1,0 +1,151 @@
+"""Forced subprocess termination and checkpoint recovery against the Test Stand."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from resilient_browser_automation import CatalogRecord
+from resilient_browser_automation.storage import JobState, SQLiteStore
+from resilient_browser_automation.test_runs import TestRun as RunContext
+
+pytestmark = pytest.mark.integration
+
+
+def _kill_process_tree(process: subprocess.Popen[str]) -> None:
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        result = subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        if result.returncode != 0 and process.poll() is None:
+            raise RuntimeError(f"could not terminate worker process tree: {result.stderr}")
+    else:
+        kill_process_group = getattr(os, "killpg")
+        kill_signal = getattr(signal, "SIGKILL")
+        kill_process_group(process.pid, kill_signal)
+    process.wait(timeout=15)
+
+
+def test_forced_worker_termination_recovers_exact_dataset(test_run: RunContext) -> None:
+    database = test_run.storage_dir / "forced-termination.sqlite3"
+    job_id = "forced-termination"
+    target_url = test_run.scenario_url("success", total_pages=4)
+    first_arguments = [
+        "run",
+        "--url",
+        target_url,
+        "--job-id",
+        job_id,
+        "--database",
+        str(database),
+        "--page-limit",
+        "4",
+        "--output-format",
+        "json",
+    ]
+    hook_directory = Path(__file__).with_name("process_hooks")
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = os.pathsep.join(
+        filter(None, (str(hook_directory), environment.get("PYTHONPATH", "")))
+    )
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(90)
+        host, port = listener.getsockname()
+        environment["RBA_TEST_CHECKPOINT_GATE"] = f"{host}:{port}"
+        environment["RBA_TEST_CHECKPOINT_PAGE"] = "2"
+        command = [sys.executable, "-m", "resilient_browser_automation", *first_arguments]
+        worker = subprocess.Popen(
+            command,
+            cwd=Path.cwd(),
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=os.name != "nt",
+        )
+        try:
+            connection, _ = listener.accept()
+            with connection:
+                message = connection.recv(128)
+                assert message == b"page-committed:2\n"
+                # The test-only hook blocks the worker after SQLite committed page 2.
+                _kill_process_tree(worker)
+        finally:
+            if worker.poll() is None:
+                _kill_process_tree(worker)
+        stdout, stderr = worker.communicate(timeout=15)
+
+    assert worker.returncode != 0
+    assert stdout == ""
+    assert stderr == ""
+
+    async def assert_durable_checkpoint() -> tuple[CatalogRecord, ...]:
+        store = SQLiteStore(database)
+        job = await store.get_job(job_id)
+        records = await store.get_records(job_id)
+        assert job is not None and job.state is JobState.RUNNING
+        assert job.checkpoint_page == 2
+        assert len(records) == 10
+        return records
+
+    committed_records = asyncio.run(assert_durable_checkpoint())
+    resume_arguments = [
+        *first_arguments,
+        "--resume",
+        "--resume-page-parameter",
+        "resume_page",
+    ]
+    resumed = subprocess.run(
+        [sys.executable, "-m", "resilient_browser_automation", *resume_arguments],
+        capture_output=True,
+        check=False,
+        env=os.environ.copy(),
+        text=True,
+        timeout=60,
+    )
+    details = f"stdout:\n{resumed.stdout}\nstderr:\n{resumed.stderr}"
+    assert resumed.returncode == 0, details
+    summary = json.loads(resumed.stdout)
+    assert summary["outcome"] == "completed", details
+    assert summary["checkpoint_page"] == 4, details
+    assert summary["item_count"] == 20, details
+
+    async def assert_final_dataset() -> None:
+        store = SQLiteStore(database)
+        job = await store.get_job(job_id)
+        records = await store.get_records(job_id)
+        assert job is not None and job.state is JobState.COMPLETED
+        assert job.checkpoint_page == 4
+        assert len(records) == 20
+        assert len({record.item_id for record in records}) == 20
+        resumed_url = f"{target_url}&resume_page=3"
+        expected = tuple(
+            CatalogRecord(
+                item_id=f"item-{number:03}",
+                name=f"Catalog item {number}",
+                price=Decimal(f"{number}.99"),
+                source_url=target_url if number <= 10 else resumed_url,
+            )
+            for number in range(1, 21)
+        )
+        assert records == expected
+        assert records[:10] == committed_records
+
+    asyncio.run(assert_final_dataset())
