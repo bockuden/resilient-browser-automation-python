@@ -425,6 +425,13 @@ container with:
 uv run --locked pytest tests/integration -m integration
 ```
 
+The forced-termination integration test supports Windows and POSIX hosts with
+Docker and Chromium available. It uses a test-only `sitecustomize` hook and a
+local socket handshake to pause the child worker immediately after page 2 is
+committed, then kills the owned process tree (`taskkill /T /F` on Windows or a
+process-group signal on POSIX). This synchronization code is isolated under
+`tests/integration/process_hooks`; normal worker behavior has no test hooks.
+
 The commands above use the committed `uv.lock` so contributors get the same
 resolved versions. After intentionally changing dependency constraints, refresh
 that lockfile with `uv lock` and verify it with `uv lock --check`.
