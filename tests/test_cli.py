@@ -11,7 +11,9 @@ from pathlib import Path
 import pytest
 
 import resilient_browser_automation.cli as cli
+from resilient_browser_automation.catalog import CatalogSelectors
 from resilient_browser_automation.cli import _write_output, main
+from resilient_browser_automation.config import JobSpec, TargetConfig
 from resilient_browser_automation.storage import JobState, SQLiteStore
 
 
@@ -137,6 +139,163 @@ def test_execution_failure_and_cancellation_have_distinct_exit_codes(
         assert job is not None and job.state is expected_state
 
     asyncio.run(read_state())
+
+
+def test_completed_compatible_redelivery_returns_without_opening_browser(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "completed.sqlite3"
+    url = "https://catalog.example/items?category=books"
+
+    async def create_completed_job() -> None:
+        store = SQLiteStore(database)
+        await store.initialize()
+        job = JobSpec(
+            job_id="completed-job",
+            target=TargetConfig(name="catalog", base_url="https://catalog.example"),
+            target_url=url,
+            page_limit=5,
+        )
+        await store.create_job(job, selector_identity=cli._selector_identity(CatalogSelectors()))
+        await store.set_job_state("completed-job", JobState.COMPLETED)
+
+    asyncio.run(create_completed_job())
+
+    def browser_must_not_open() -> None:
+        pytest.fail("completed compatible redelivery opened a browser")
+
+    monkeypatch.setattr(cli, "BrowserManager", browser_must_not_open)
+    exit_code = main(
+        [
+            "run",
+            "--url",
+            url,
+            "--job-id",
+            "completed-job",
+            "--database",
+            str(database),
+            "--page-limit",
+            "10",
+            "--retry-max-attempts",
+            "1",
+            "--job-timeout-seconds",
+            "120",
+            "--operation-timeout-seconds",
+            "30",
+            "--output-format",
+            "json",
+        ]
+    )
+    output = capsys.readouterr()
+    summary = json.loads(output.out)
+    assert exit_code == 0
+    assert summary["outcome"] == "completed"
+    assert summary["end_reason"] == "already_completed"
+    assert output.err == ""
+
+
+@pytest.mark.parametrize(
+    ("url", "selector", "expected_error"),
+    [
+        (
+            "https://catalog.example/items?category=music",
+            None,
+            "belongs to a different target",
+        ),
+        (
+            "https://catalog.example/items?category=books",
+            "other-catalog",
+            "different catalog selectors",
+        ),
+    ],
+)
+def test_incompatible_job_id_reuse_is_rejected_actionably(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    selector: str | None,
+    expected_error: str,
+) -> None:
+    database = tmp_path / "incompatible.sqlite3"
+    original_url = "https://catalog.example/items?category=books"
+
+    async def create_job() -> None:
+        store = SQLiteStore(database)
+        await store.initialize()
+        job = JobSpec(
+            job_id="fixed-job-id",
+            target=TargetConfig(name="catalog", base_url="https://catalog.example"),
+            target_url=original_url,
+            page_limit=5,
+        )
+        await store.create_job(job, selector_identity=cli._selector_identity(CatalogSelectors()))
+
+    asyncio.run(create_job())
+    monkeypatch.setattr(cli, "BrowserManager", lambda: pytest.fail("browser must not open"))
+    arguments = [
+        "run",
+        "--url",
+        url,
+        "--job-id",
+        "fixed-job-id",
+        "--database",
+        str(database),
+        "--output-format",
+        "json",
+    ]
+    if selector:
+        arguments.extend(["--catalog-testid", selector])
+
+    assert main(arguments) == 1
+    output = capsys.readouterr()
+    assert expected_error in output.err
+
+
+def test_concurrent_active_delivery_of_one_job_is_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered_browser = asyncio.Event()
+    release_browser = asyncio.Event()
+
+    class PausedBrowserManager:
+        async def __aenter__(self) -> PausedBrowserManager:
+            entered_browser.set()
+            await release_browser.wait()
+            raise RuntimeError("test worker stopped")
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+    monkeypatch.setattr(cli, "BrowserManager", PausedBrowserManager)
+    arguments = [
+        "run",
+        "--url",
+        "https://catalog.example/items",
+        "--job-id",
+        "active-job",
+        "--database",
+        str(tmp_path / "active.sqlite3"),
+        "--output-format",
+        "json",
+    ]
+    options = cli._options_from_args(cli.build_parser().parse_args(arguments))
+
+    async def run() -> None:
+        first_delivery = asyncio.create_task(cli._execute(options))
+        await asyncio.wait_for(entered_browser.wait(), timeout=5)
+        second_delivery = await cli._execute(options)
+        assert second_delivery[0] == 1
+        assert second_delivery[2] is not None
+        assert "already active in this process" in second_delivery[2]
+        release_browser.set()
+        first_result = await first_delivery
+        assert first_result[0] == 1
+
+    asyncio.run(run())
 
 
 def test_human_diagnostics_are_separate_from_machine_output(
