@@ -149,3 +149,108 @@ def test_forced_worker_termination_recovers_exact_dataset(test_run: RunContext) 
         assert records[:10] == committed_records
 
     asyncio.run(assert_final_dataset())
+
+
+def test_database_owner_rejects_second_process_and_releases_after_death(
+    test_run: RunContext,
+) -> None:
+    database = test_run.storage_dir / "database-owner.sqlite3"
+    job_id = "database-owner"
+    target_url = test_run.scenario_url("success", total_pages=3)
+    owner_arguments = [
+        "run",
+        "--url",
+        target_url,
+        "--job-id",
+        job_id,
+        "--database",
+        str(database),
+        "--page-limit",
+        "3",
+        "--output-format",
+        "json",
+    ]
+    hook_directory = Path(__file__).with_name("process_hooks")
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = os.pathsep.join(
+        filter(None, (str(hook_directory), environment.get("PYTHONPATH", "")))
+    )
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(90)
+        host, port = listener.getsockname()
+        environment["RBA_TEST_CHECKPOINT_GATE"] = f"{host}:{port}"
+        environment["RBA_TEST_CHECKPOINT_PAGE"] = "1"
+        owner = subprocess.Popen(
+            [sys.executable, "-m", "resilient_browser_automation", *owner_arguments],
+            cwd=Path.cwd(),
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=os.name != "nt",
+        )
+        try:
+            connection, _ = listener.accept()
+            with connection:
+                assert connection.recv(128) == b"page-committed:1\n"
+                competitor_arguments = [
+                    *owner_arguments[:4],
+                    "different-job-same-database",
+                    *owner_arguments[5:],
+                ]
+                competitor = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "resilient_browser_automation",
+                        *competitor_arguments,
+                    ],
+                    capture_output=True,
+                    check=False,
+                    env=os.environ.copy(),
+                    text=True,
+                    timeout=15,
+                )
+                assert competitor.returncode == 1
+                assert "already owned by another worker process" in competitor.stderr
+                _kill_process_tree(owner)
+        finally:
+            if owner.poll() is None:
+                _kill_process_tree(owner)
+        owner.communicate(timeout=15)
+
+    resume_arguments = [
+        *owner_arguments,
+        "--resume",
+        "--resume-page-parameter",
+        "resume_page",
+    ]
+    resumed = subprocess.run(
+        [sys.executable, "-m", "resilient_browser_automation", *resume_arguments],
+        capture_output=True,
+        check=False,
+        env=os.environ.copy(),
+        text=True,
+        timeout=60,
+    )
+    details = f"stdout:\n{resumed.stdout}\nstderr:\n{resumed.stderr}"
+    assert resumed.returncode == 0, details
+    summary = json.loads(resumed.stdout)
+    assert summary["outcome"] == "completed", details
+    assert summary["checkpoint_page"] == 3, details
+    assert summary["item_count"] == 15, details
+
+    async def assert_reclaimed_job() -> None:
+        store = SQLiteStore(database)
+        job = await store.get_job(job_id)
+        records = await store.get_records(job_id)
+        assert job is not None and job.state is JobState.COMPLETED
+        assert job.checkpoint_page == 3
+        assert tuple(record.item_id for record in records) == tuple(
+            f"item-{number:03}" for number in range(1, 16)
+        )
+
+    asyncio.run(assert_reclaimed_job())

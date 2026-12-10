@@ -119,7 +119,7 @@ def test_real_database_persists_job_metadata_and_schema_version(tmp_path: Path) 
         assert await store.get_records("job-001") == (_record("item-003"),)
 
         with sqlite3.connect(database) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
             assert connection.execute(
                 "SELECT price, source_url FROM catalog_records WHERE job_id = ? AND item_id = ?",
                 ("job-001", "item-003"),
@@ -127,6 +127,82 @@ def test_real_database_persists_job_metadata_and_schema_version(tmp_path: Path) 
                 "19.95",
                 "https://catalog.example/items?category=books",
             )
+
+    asyncio.run(run())
+
+
+def test_schema_v1_migration_marks_selector_identity_as_unknown(tmp_path: Path) -> None:
+    database = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY,
+                target_name TEXT NOT NULL,
+                target_url TEXT NOT NULL,
+                page_limit INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                checkpoint_page INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE catalog_records (
+                job_id TEXT NOT NULL REFERENCES jobs(job_id),
+                item_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                price TEXT NOT NULL,
+                source_url TEXT NOT NULL,
+                PRIMARY KEY (job_id, item_id)
+            );
+            INSERT INTO jobs VALUES (
+                'legacy-job', 'catalog', 'https://catalog.example/items', 5,
+                'failed', 1, 'created', 'updated'
+            );
+            PRAGMA user_version = 1;
+            """
+        )
+
+    async def run() -> None:
+        store = SQLiteStore(database)
+        await store.initialize()
+        job = await store.get_job("legacy-job")
+        assert job is not None
+        assert job.selector_identity == ""
+        with sqlite3.connect(database) as connection:
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+
+    asyncio.run(run())
+
+
+def test_duplicate_active_job_claim_is_rejected_and_can_be_released(tmp_path: Path) -> None:
+    async def run() -> None:
+        database = tmp_path / "worker.sqlite3"
+        first = SQLiteStore(database)
+        second = SQLiteStore(database)
+
+        await first.claim_active_job("same-job")
+        with pytest.raises(StorageError, match="already active in this process"):
+            await second.claim_active_job("same-job")
+
+        await first.release_active_job("same-job")
+        await second.claim_active_job("same-job")
+        await second.release_active_job("same-job")
+
+    asyncio.run(run())
+
+
+def test_database_ownership_is_released_after_last_same_process_lease(tmp_path: Path) -> None:
+    async def run() -> None:
+        database = tmp_path / "worker.sqlite3"
+        first = SQLiteStore(database)
+        second = SQLiteStore(database)
+        await first.acquire_database_ownership()
+        await second.acquire_database_ownership()
+
+        await first.release_database_ownership()
+        await second.acquire_database_ownership()
+        await second.release_database_ownership()
+        await second.release_database_ownership()
 
     asyncio.run(run())
 

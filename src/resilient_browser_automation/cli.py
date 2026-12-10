@@ -9,7 +9,7 @@ import math
 import os
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Never
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -29,7 +29,7 @@ from resilient_browser_automation.config import (
 from resilient_browser_automation.errors import PermanentTargetError, TransientTargetError
 from resilient_browser_automation.results import JobOutcome
 from resilient_browser_automation.retry import RetryPolicy
-from resilient_browser_automation.storage import JobState, SQLiteStore
+from resilient_browser_automation.storage import JobState, SQLiteStore, StoredJob
 
 _INVALID_INPUT = 64
 _EXECUTION_FAILURE = 1
@@ -224,9 +224,49 @@ def _summary(
     }
 
 
+def _selector_identity(selectors: CatalogSelectors) -> str:
+    return json.dumps(asdict(selectors), sort_keys=True, separators=(",", ":"))
+
+
 async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | None]:
-    job = options.job
     store = SQLiteStore(options.database)
+    claimed = False
+    owned = False
+    try:
+        await store.claim_active_job(options.job.job_id)
+        claimed = True
+        await store.acquire_database_ownership()
+        owned = True
+    except Exception as error:
+        if claimed:
+            await store.release_active_job(options.job.job_id)
+        diagnostic = str(error) or type(error).__name__
+        return (
+            _EXECUTION_FAILURE,
+            _summary(
+                options.job,
+                options.database,
+                outcome=JobOutcome.FAILED,
+                error=diagnostic,
+            ),
+            diagnostic,
+        )
+
+    try:
+        return await _execute_owned(options, store)
+    finally:
+        try:
+            if owned:
+                await store.release_database_ownership()
+        finally:
+            if claimed:
+                await store.release_active_job(options.job.job_id)
+
+
+async def _execute_owned(
+    options: _RunOptions, store: SQLiteStore
+) -> tuple[int, dict[str, Any], str | None]:
+    job = options.job
     created = False
     outcome = JobOutcome.FAILED
     end_reason: str | None = None
@@ -239,16 +279,20 @@ async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | Non
         checkpoint_page = 0
         initial_page = 1
         navigation_url = job.target_url
+        selector_identity = _selector_identity(options.selectors)
+        stored_job = await store.get_job(job.job_id)
         if options.resume:
-            stored_job = await store.get_job(job.job_id)
             if stored_job is None:
                 raise ConfigurationError(f"cannot resume missing job {job.job_id!r}")
-            ignored_parameters = set(options.resume_drop_query_parameters)
-            ignored_parameters.update(options.resume_allow_query_changes)
-            if stored_job.target_name != job.target.name or _resume_identity(
-                stored_job.target_url, ignored_parameters
-            ) != _resume_identity(job.target_url, ignored_parameters):
-                raise ConfigurationError("resume target does not match the stored job")
+            _validate_job_compatibility(
+                stored_job,
+                job,
+                selector_identity,
+                ignored_parameters=(
+                    set(options.resume_drop_query_parameters)
+                    | set(options.resume_allow_query_changes)
+                ),
+            )
             if stored_job.state is JobState.COMPLETED:
                 raise ConfigurationError(f"job {job.job_id!r} is already completed")
             checkpoint_page = stored_job.checkpoint_page
@@ -273,7 +317,27 @@ async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | Non
                 page_limit=page_limit,
             )
         else:
-            await store.create_job(job)
+            if stored_job is not None:
+                _validate_job_compatibility(stored_job, job, selector_identity)
+                if stored_job.state is JobState.COMPLETED:
+                    item_count = len(await store.get_records(job.job_id))
+                    return (
+                        0,
+                        _summary(
+                            job,
+                            options.database,
+                            outcome=JobOutcome.COMPLETED,
+                            checkpoint_page=stored_job.checkpoint_page,
+                            item_count=item_count,
+                            end_reason="already_completed",
+                        ),
+                        None,
+                    )
+                raise ConfigurationError(
+                    f"job {job.job_id!r} already exists with state "
+                    f"{stored_job.state.value}; pass --resume to continue it"
+                )
+            await store.create_job(job, selector_identity=selector_identity)
             page_limit = job.page_limit
             start_page = 1
         created = True
@@ -387,6 +451,33 @@ def _resume_identity(url: str, ignored_parameters: set[str]) -> tuple[object, ..
         )
     )
     return parts.scheme.casefold(), parts.netloc.casefold(), parts.path, query, parts.fragment
+
+
+def _validate_job_compatibility(
+    stored_job: StoredJob,
+    job: JobSpec,
+    selector_identity: str,
+    *,
+    ignored_parameters: set[str] | None = None,
+) -> None:
+    ignored = ignored_parameters or set()
+    if stored_job.target_name != job.target.name or _resume_identity(
+        stored_job.target_url, ignored
+    ) != _resume_identity(job.target_url, ignored):
+        raise ConfigurationError(
+            f"job ID {job.job_id!r} belongs to a different target; "
+            "use the original target or choose a new job ID"
+        )
+    if not stored_job.selector_identity:
+        raise ConfigurationError(
+            f"job ID {job.job_id!r} predates selector compatibility metadata; "
+            "create a new job ID instead of reusing this state"
+        )
+    if stored_job.selector_identity != selector_identity:
+        raise ConfigurationError(
+            f"job ID {job.job_id!r} was created with different catalog selectors; "
+            "restore the original selector options or choose a new job ID"
+        )
 
 
 def _resume_navigation_url(

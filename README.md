@@ -380,6 +380,30 @@ When the checkpoint is already at the final page, resume probes the following
 page without committing it so a process interrupted between the final page
 transaction and the completed state can safely finalize.
 
+### Job identity and database ownership
+
+A job ID is scoped to one SQLite database. Reusing it requires the same target
+name, target URL, and catalog selectors. URL query changes are allowed only
+through the explicit resume options above. Page limits may be increased, and
+retry, timeout, and login-attempt settings may change because they control
+execution rather than the data being collected. Credentials are not persisted;
+resume with the same account used for the original run. Re-delivering a
+compatible completed job returns its stored outcome without opening a browser.
+For an existing non-completed job, pass `--resume` to continue it.
+
+One worker process owns a database at a time. The worker uses an OS advisory
+lock on a sibling `.owner.lock` file; the file can remain after a run because
+ownership is the OS lock, not the file's presence. The operating system releases
+that lock when a process exits, so recovery does not depend on guessing whether
+a PID in a stale lock file is still alive. Duplicate active delivery of the
+same job ID is also rejected within one process. Keep the SQLite database on a
+local filesystem; network filesystem locking is outside the supported contract.
+
+The schema migration preserves older job rows. Jobs created before selector
+identity was recorded are rejected for reuse because their extraction settings
+cannot be verified; assign those jobs a new ID to run them under the current
+compatibility contract.
+
 ### Start the integration Test Stand
 
 Docker must be running. The harness starts the released Test Stand `1.2.0`
