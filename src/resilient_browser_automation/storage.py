@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
+from typing import BinaryIO
 
 from resilient_browser_automation.catalog import CatalogRecord
 from resilient_browser_automation.config import JobSpec
 from resilient_browser_automation.errors import StorageError
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
+_ACTIVE_JOB_GUARD = threading.Lock()
+_ACTIVE_JOBS: set[tuple[Path, str]] = set()
+_DATABASE_OWNERSHIP_GUARD = threading.Lock()
+_DATABASE_OWNERS: dict[Path, tuple[BinaryIO, int]] = {}
 
 
 class JobState(StrEnum):
@@ -38,6 +45,7 @@ class StoredJob:
     page_limit: int
     state: JobState
     checkpoint_page: int
+    selector_identity: str = ""
 
 
 class SQLiteStore:
@@ -52,6 +60,7 @@ class SQLiteStore:
         if isinstance(timeout_seconds, bool) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
         self._path = Path(path)
+        self._ownership_key = self._path.resolve(strict=False)
         self._timeout_seconds = timeout_seconds
 
     async def initialize(self) -> None:
@@ -59,10 +68,30 @@ class SQLiteStore:
 
         await asyncio.to_thread(self._initialize)
 
-    async def create_job(self, job: JobSpec) -> None:
-        """Insert the initial pending job row."""
+    async def create_job(self, job: JobSpec, *, selector_identity: str = "") -> None:
+        """Insert an initial pending job with its extraction-selector identity."""
 
-        await asyncio.to_thread(self._create_job, job)
+        await asyncio.to_thread(self._create_job, job, selector_identity)
+
+    async def claim_active_job(self, job_id: str) -> None:
+        """Reject a second active delivery of this job in this process."""
+
+        await asyncio.to_thread(self._claim_active_job, job_id)
+
+    async def release_active_job(self, job_id: str) -> None:
+        """Release this process's active-delivery claim."""
+
+        await asyncio.to_thread(self._release_active_job, job_id)
+
+    async def acquire_database_ownership(self) -> None:
+        """Acquire an OS lock that excludes workers in other processes."""
+
+        await asyncio.to_thread(self._acquire_database_ownership)
+
+    async def release_database_ownership(self) -> None:
+        """Release this process's database ownership handle."""
+
+        await asyncio.to_thread(self._release_database_ownership)
 
     async def set_job_state(self, job_id: str, state: JobState) -> None:
         """Update a job's observable lifecycle state."""
@@ -129,6 +158,7 @@ class SQLiteStore:
                                 'pending', 'running', 'completed', 'failed',
                                 'incomplete', 'cancelled'
                             )),
+                            selector_identity TEXT NOT NULL DEFAULT '',
                             checkpoint_page INTEGER NOT NULL DEFAULT 0
                                 CHECK (checkpoint_page >= 0),
                             created_at TEXT NOT NULL,
@@ -142,30 +172,38 @@ class SQLiteStore:
                             source_url TEXT NOT NULL,
                             PRIMARY KEY (job_id, item_id)
                         );
-                        PRAGMA user_version = 1;
+                        PRAGMA user_version = 2;
                         COMMIT;
                         """
                     )
+                elif version == 1:
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute(
+                        "ALTER TABLE jobs ADD COLUMN selector_identity TEXT NOT NULL DEFAULT ''"
+                    )
+                    connection.execute("PRAGMA user_version = 2")
+                    connection.commit()
         except StorageError:
             raise
         except sqlite3.Error as error:
             raise StorageError("could not initialize SQLite schema") from error
 
-    def _create_job(self, job: JobSpec) -> None:
+    def _create_job(self, job: JobSpec, selector_identity: str) -> None:
         now = _utc_now()
         try:
             with self._connect() as connection:
                 connection.execute(
                     """INSERT INTO jobs (
-                        job_id, target_name, target_url, page_limit, state,
+                        job_id, target_name, target_url, page_limit, state, selector_identity,
                         checkpoint_page, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)""",
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)""",
                     (
                         job.job_id,
                         job.target.name,
                         job.target_url,
                         job.page_limit,
                         JobState.PENDING.value,
+                        selector_identity,
                         now,
                         now,
                     ),
@@ -184,6 +222,84 @@ class SQLiteStore:
                     raise StorageError(f"job {job_id!r} does not exist")
         except sqlite3.Error as error:
             raise StorageError(f"could not update job {job_id!r}") from error
+
+    def _claim_active_job(self, job_id: str) -> None:
+        key = (self._ownership_key, job_id)
+        with _ACTIVE_JOB_GUARD:
+            if key in _ACTIVE_JOBS:
+                raise StorageError(
+                    f"job {job_id!r} is already active in this process; "
+                    "wait for it to finish before redelivering it"
+                )
+            _ACTIVE_JOBS.add(key)
+
+    def _release_active_job(self, job_id: str) -> None:
+        key = (self._ownership_key, job_id)
+        with _ACTIVE_JOB_GUARD:
+            _ACTIVE_JOBS.discard(key)
+
+    def _acquire_database_ownership(self) -> None:
+        with _DATABASE_OWNERSHIP_GUARD:
+            current = _DATABASE_OWNERS.get(self._ownership_key)
+            if current is not None:
+                _DATABASE_OWNERS[self._ownership_key] = (current[0], current[1] + 1)
+                return
+
+            lock_path = Path(f"{self._ownership_key}.owner.lock")
+            handle: BinaryIO | None = None
+            try:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                handle = lock_path.open("a+b")
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    flock = getattr(fcntl, "flock")
+                    lock_exclusive = getattr(fcntl, "LOCK_EX")
+                    lock_nonblocking = getattr(fcntl, "LOCK_NB")
+                    flock(handle.fileno(), lock_exclusive | lock_nonblocking)
+            except OSError as error:
+                if handle is not None:
+                    handle.close()
+                    message = (
+                        f"database {self._path} is already owned by another worker process; "
+                        "wait for that worker to exit before opening this database"
+                    )
+                else:
+                    message = f"cannot create database ownership lock {lock_path}: {error}"
+                raise StorageError(message) from error
+            _DATABASE_OWNERS[self._ownership_key] = (handle, 1)
+
+    def _release_database_ownership(self) -> None:
+        with _DATABASE_OWNERSHIP_GUARD:
+            current = _DATABASE_OWNERS.get(self._ownership_key)
+            if current is None:
+                return
+            handle, references = current
+            if references > 1:
+                _DATABASE_OWNERS[self._ownership_key] = (handle, references - 1)
+                return
+            del _DATABASE_OWNERS[self._ownership_key]
+            try:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    getattr(fcntl, "flock")(handle.fileno(), getattr(fcntl, "LOCK_UN"))
+            finally:
+                handle.close()
 
     def _update_page_limit(self, job_id: str, page_limit: int) -> None:
         try:
@@ -259,7 +375,7 @@ class SQLiteStore:
             with self._connect() as connection:
                 row = connection.execute(
                     """SELECT job_id, target_name, target_url, page_limit, state,
-                              checkpoint_page
+                              checkpoint_page, selector_identity
                        FROM jobs WHERE job_id = ?""",
                     (job_id,),
                 ).fetchone()
@@ -272,6 +388,7 @@ class SQLiteStore:
                     page_limit=row["page_limit"],
                     state=JobState(row["state"]),
                     checkpoint_page=row["checkpoint_page"],
+                    selector_identity=row["selector_identity"],
                 )
         except (sqlite3.Error, ValueError) as error:
             raise StorageError(f"could not read job {job_id!r}") from error
