@@ -20,6 +20,7 @@ from resilient_browser_automation.errors import StorageError
 _SCHEMA_VERSION = 2
 _ACTIVE_JOB_GUARD = threading.Lock()
 _ACTIVE_JOBS: set[tuple[Path, str]] = set()
+_SCHEMA_INITIALIZATION_GUARD = threading.Lock()
 _DATABASE_OWNERSHIP_GUARD = threading.Lock()
 _DATABASE_OWNERS: dict[Path, tuple[BinaryIO, int]] = {}
 
@@ -136,6 +137,13 @@ class SQLiteStore:
         return connection
 
     def _initialize(self) -> None:
+        # Serialize schema inspection/migration across same-process workers.
+        # Otherwise two first jobs can both observe version 0 before either
+        # creates the tables, and the second then attempts duplicate DDL.
+        with _SCHEMA_INITIALIZATION_GUARD:
+            self._initialize_schema()
+
+    def _initialize_schema(self) -> None:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             with self._connect() as connection:

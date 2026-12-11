@@ -1,4 +1,4 @@
-"""Command-line entry point for running a single catalog job."""
+"""Command-line entry point for bounded catalog job execution."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 import math
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Never
@@ -62,6 +62,14 @@ class _RunOptions:
     resume_allow_query_changes: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _BatchEntry:
+    line_number: int
+    options: _RunOptions | None
+    error: str | None = None
+    job_id: str | None = None
+
+
 def _positive_integer(value: str) -> int:
     try:
         parsed = int(value)
@@ -93,44 +101,54 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_ArgumentParser)
     run = commands.add_parser("run", help="collect one catalog into SQLite")
     run.add_argument("--url", required=True, help="absolute catalog URL")
-    run.add_argument("--job-id", help="stable job identity (generated when omitted)")
-    run.add_argument("--target-name", default="catalog", help="short target label")
-    run.add_argument("--database", type=Path, default=Path("automation.sqlite3"))
-    run.add_argument("--page-limit", type=_positive_integer)
-    run.add_argument(
+    _add_execution_options(run)
+
+    batch = commands.add_parser("run-batch", help="collect jobs from a JSON Lines file")
+    batch.add_argument("--input", required=True, type=Path, help="JSON Lines job input")
+    batch.add_argument("--max-concurrency", type=_positive_integer, default=4)
+    batch.add_argument("--max-queued", type=_positive_integer, default=8)
+    _add_execution_options(batch)
+    return parser
+
+
+def _add_execution_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--job-id", help="stable job identity (generated when omitted)")
+    parser.add_argument("--target-name", default="catalog", help="short target label")
+    parser.add_argument("--database", type=Path, default=Path("automation.sqlite3"))
+    parser.add_argument("--page-limit", type=_positive_integer)
+    parser.add_argument(
         "--resume", action="store_true", help="continue an existing job from its SQLite checkpoint"
     )
-    run.add_argument(
+    parser.add_argument(
         "--resume-page-parameter",
         help="target query parameter that directly loads the next page (for example resume_page)",
     )
-    run.add_argument(
+    parser.add_argument(
         "--resume-drop-query-parameter",
         action="append",
         default=[],
         help="explicitly omit a target query parameter when resuming; repeat as needed",
     )
-    run.add_argument(
+    parser.add_argument(
         "--resume-allow-query-change",
         action="append",
         default=[],
         help="allow the supplied URL to change this query parameter's value when resuming",
     )
-    run.add_argument("--job-timeout-seconds", type=_positive_float, default=300.0)
-    run.add_argument("--operation-timeout-seconds", type=_positive_float, default=30.0)
-    run.add_argument("--retry-max-attempts", type=_positive_integer, default=3)
-    run.add_argument("--retry-initial-delay-seconds", type=_positive_float, default=0.5)
-    run.add_argument("--retry-max-delay-seconds", type=_positive_float, default=30.0)
-    run.add_argument("--retry-multiplier", type=_positive_float, default=2.0)
-    run.add_argument("--login-max-attempts", type=_positive_integer, default=2)
-    run.add_argument("--output-format", choices=("human", "json"), default="human")
-    run.add_argument("--catalog-testid", default="catalog")
-    run.add_argument("--item-testid", default="catalog-item")
-    run.add_argument("--item-id-attribute", default="data-item-id")
-    run.add_argument("--name-testid", default="item-name")
-    run.add_argument("--price-testid", default="item-price")
-    run.add_argument("--next-page-testid", default="next-page")
-    return parser
+    parser.add_argument("--job-timeout-seconds", type=_positive_float, default=300.0)
+    parser.add_argument("--operation-timeout-seconds", type=_positive_float, default=30.0)
+    parser.add_argument("--retry-max-attempts", type=_positive_integer, default=3)
+    parser.add_argument("--retry-initial-delay-seconds", type=_positive_float, default=0.5)
+    parser.add_argument("--retry-max-delay-seconds", type=_positive_float, default=30.0)
+    parser.add_argument("--retry-multiplier", type=_positive_float, default=2.0)
+    parser.add_argument("--login-max-attempts", type=_positive_integer, default=2)
+    parser.add_argument("--output-format", choices=("human", "json"), default="human")
+    parser.add_argument("--catalog-testid", default="catalog")
+    parser.add_argument("--item-testid", default="catalog-item")
+    parser.add_argument("--item-id-attribute", default="data-item-id")
+    parser.add_argument("--name-testid", default="item-name")
+    parser.add_argument("--price-testid", default="item-price")
+    parser.add_argument("--next-page-testid", default="next-page")
 
 
 def _options_from_args(args: argparse.Namespace) -> _RunOptions:
@@ -197,6 +215,146 @@ def _options_from_args(args: argparse.Namespace) -> _RunOptions:
         tuple(args.resume_drop_query_parameter),
         tuple(args.resume_allow_query_change),
     )
+
+
+def _options_from_batch_record(
+    args: argparse.Namespace, record: object, line_number: int
+) -> _RunOptions:
+    if not isinstance(record, Mapping):
+        raise ConfigurationError("each input line must contain a JSON object")
+    allowed_keys = {"job_id", "url", "target_name", "page_limit"}
+    unknown = set(record) - allowed_keys
+    if unknown:
+        raise ConfigurationError(f"unknown fields: {', '.join(sorted(map(str, unknown)))}")
+    job_id = record.get("job_id")
+    url = record.get("url")
+    if not isinstance(job_id, str) or not job_id.strip():
+        raise ConfigurationError("job_id must be a non-empty string")
+    if not isinstance(url, str) or not url:
+        raise ConfigurationError("url must be a non-empty string")
+    target_name = record.get("target_name", args.target_name)
+    if not isinstance(target_name, str):
+        raise ConfigurationError("target_name must be a string")
+    page_limit = record.get("page_limit", args.page_limit)
+    if page_limit is not None and (
+        isinstance(page_limit, bool) or not isinstance(page_limit, int) or page_limit <= 0
+    ):
+        raise ConfigurationError("page_limit must be a positive integer")
+
+    job_args = argparse.Namespace(**vars(args))
+    job_args.url = url
+    job_args.job_id = job_id
+    job_args.target_name = target_name
+    job_args.page_limit = page_limit
+    try:
+        return _options_from_args(job_args)
+    except ConfigurationError as error:
+        raise ConfigurationError(f"invalid job record on line {line_number}: {error}") from error
+
+
+async def _execute_batch(args: argparse.Namespace) -> int:
+    """Run JSON Lines input with fixed workers and a bounded queue."""
+
+    try:
+        input_file = args.input.open("r", encoding="utf-8")
+    except OSError as error:
+        raise ConfigurationError(f"cannot open batch input {args.input}: {error}") from error
+
+    queue: asyncio.Queue[_BatchEntry | None] = asyncio.Queue(maxsize=args.max_queued)
+    had_errors = False
+
+    async def produce() -> None:
+        nonlocal had_errors
+        try:
+            with input_file:
+                line_number = 0
+                while True:
+                    line = await asyncio.to_thread(input_file.readline)
+                    if line == "":
+                        break
+                    line_number += 1
+                    if not line.strip():
+                        continue
+                    try:
+                        record = json.loads(line)
+                        options = _options_from_batch_record(args, record, line_number)
+                        entry = _BatchEntry(line_number, options, job_id=options.job.job_id)
+                    except (json.JSONDecodeError, ConfigurationError) as error:
+                        had_errors = True
+                        entry = _BatchEntry(line_number, None, str(error))
+                    await queue.put(entry)
+        except (OSError, UnicodeError) as error:
+            had_errors = True
+            _write_batch_diagnostic(f"cannot read batch input {args.input}: {error}")
+        finally:
+            for _ in range(args.max_concurrency):
+                await queue.put(None)
+
+    async def consume() -> None:
+        nonlocal had_errors
+        while True:
+            entry = await queue.get()
+            try:
+                if entry is None:
+                    return
+                if entry.options is None:
+                    had_errors = True
+                    summary = {
+                        "job_id": entry.job_id or f"line-{entry.line_number}",
+                        "target": args.target_name,
+                        "outcome": "invalid_input",
+                        "checkpoint_page": 0,
+                        "pages_committed": 0,
+                        "item_count": 0,
+                        "end_reason": None,
+                        "database": str(args.database),
+                        "error": entry.error,
+                        "selector_fallbacks": [],
+                        "input_line": entry.line_number,
+                    }
+                    _write_batch_output(args, summary, entry.error)
+                    continue
+                try:
+                    exit_code, summary, diagnostic = await _execute(entry.options)
+                except Exception as error:
+                    exit_code = _EXECUTION_FAILURE
+                    diagnostic = str(error) or type(error).__name__
+                    summary = _summary(
+                        entry.options.job,
+                        entry.options.database,
+                        outcome=JobOutcome.FAILED,
+                        error=diagnostic,
+                    )
+                if exit_code != 0:
+                    had_errors = True
+                summary["input_line"] = entry.line_number
+                _write_batch_output(args, summary, diagnostic)
+            finally:
+                queue.task_done()
+
+    consumers = [asyncio.create_task(consume()) for _ in range(args.max_concurrency)]
+    await produce()
+    await queue.join()
+    await asyncio.gather(*consumers)
+    return _EXECUTION_FAILURE if had_errors else 0
+
+
+def _write_batch_output(
+    args: argparse.Namespace, summary: dict[str, Any], diagnostic: str | None
+) -> None:
+    if args.output_format == "json":
+        print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
+    else:
+        print(
+            f"Input line {summary['input_line']}: job {summary['job_id']} "
+            f"({summary['target']}) — {summary['outcome']}"
+        )
+    _write_batch_diagnostic(diagnostic)
+
+
+def _write_batch_diagnostic(diagnostic: str | None) -> None:
+    if diagnostic:
+        print(f"error: {diagnostic}", file=sys.stderr)
 
 
 def _summary(
@@ -519,11 +677,20 @@ def _write_output(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run one catalog job and return a stable command exit status."""
+    """Run a catalog job or a bounded batch and return a stable exit status."""
 
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
+        if args.command == "run-batch":
+            try:
+                return asyncio.run(_execute_batch(args))
+            except (ConfigurationError, ValueError) as error:
+                print(f"error: {error}", file=sys.stderr)
+                return _INVALID_INPUT
+            except KeyboardInterrupt:
+                print("error: batch cancelled", file=sys.stderr)
+                return _CANCELLED
         options = _options_from_args(args)
     except _InvalidInputError as error:
         print(f"error: {error}", file=sys.stderr)
