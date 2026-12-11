@@ -104,9 +104,19 @@ def build_parser() -> argparse.ArgumentParser:
     _add_execution_options(run)
 
     batch = commands.add_parser("run-batch", help="collect jobs from a JSON Lines file")
-    batch.add_argument("--input", required=True, type=Path, help="JSON Lines job input")
-    batch.add_argument("--max-concurrency", type=_positive_integer, default=4)
-    batch.add_argument("--max-queued", type=_positive_integer, default=8)
+    batch.add_argument("--input", required=True, type=Path, help="UTF-8 JSON Lines job input")
+    batch.add_argument(
+        "--max-concurrency",
+        type=_positive_integer,
+        default=4,
+        help="maximum number of active jobs (default: 4)",
+    )
+    batch.add_argument(
+        "--max-queued",
+        type=_positive_integer,
+        default=8,
+        help="maximum number of waiting jobs (default: 8)",
+    )
     _add_execution_options(batch)
     return parser
 

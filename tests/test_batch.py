@@ -296,6 +296,7 @@ def test_concurrent_jobs_use_separate_browser_scopes_and_persist_independently(
             assert await store.get_checkpoint(job_id) == 1
             records = await store.get_records(job_id)
             assert len(records) == 1
-            assert records[0].item_id in {f"item-{context_id}" for context_id in context_ids}
+            assert records[0].name == job_id[-1]
+            assert records[0].item_id.startswith("item-")
 
     asyncio.run(read_storage())
