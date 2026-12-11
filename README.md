@@ -322,6 +322,40 @@ stderr. Exit status is `0` for complete success, `2` when the page limit leaves
 the job incomplete, `1` for execution failure, `64` for invalid input, and
 `130` for cancellation.
 
+### Run a bounded batch
+
+`run-batch` reads one UTF-8 JSON object per line. Each object needs a stable
+`job_id` and an absolute `url`; `target_name` and `page_limit` are optional.
+Shared selectors, retry settings, credentials, resume settings, and the SQLite
+database are supplied as command-line options:
+
+```jsonl
+{"job_id":"books","url":"https://example.com/catalog?category=books","page_limit":12}
+{"job_id":"music","url":"https://example.com/catalog?category=music"}
+```
+
+```powershell
+uv run --locked resilient-browser-automation run-batch `
+  --input "jobs.jsonl" `
+  --database "data/catalog.sqlite3" `
+  --max-concurrency 4 `
+  --max-queued 8 `
+  --output-format json
+```
+
+At most `--max-concurrency` jobs run at once. The producer reads the input one
+line at a time, and the bounded queue holds no more than `--max-queued` waiting
+jobs, applying backpressure to file intake. Each job keeps its own browser
+manager and context; pages within a job are still collected sequentially. Jobs
+can safely write to the same local SQLite database.
+
+Malformed JSON lines and records with invalid fields are reported as
+`invalid_input` and skipped. A failed or incomplete job is reported without
+cancelling other jobs. JSON summaries are written as jobs finish, so their
+output order follows completion rather than input order. The batch exits with
+status `1` if any line was invalid or any job did not complete successfully;
+invalid command-line settings or an unreadable input file return `64`.
+
 The default selector test IDs match the Test Stand. Supply
 `--catalog-testid`, `--item-testid`, `--item-id-attribute`, `--name-testid`,
 `--price-testid`, and `--next-page-testid` to use another target's markup.
