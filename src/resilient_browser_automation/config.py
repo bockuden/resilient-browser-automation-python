@@ -84,6 +84,7 @@ class WorkerConfig:
 
     operation_timeout_seconds: float = 30.0
     job_timeout_seconds: float = 300.0
+    target_min_interval_seconds: float = 0.25
     retry: RetrySettings = field(default_factory=RetrySettings)
 
     def __post_init__(self) -> None:
@@ -91,8 +92,13 @@ class WorkerConfig:
             self.operation_timeout_seconds, "operation timeout"
         )
         job_timeout = _require_positive_number(self.job_timeout_seconds, "job timeout")
+        target_interval = _require_nonnegative_number(
+            self.target_min_interval_seconds, "target minimum operation interval"
+        )
         if operation_timeout > job_timeout:
             raise ConfigurationError("operation timeout must not exceed the job timeout budget")
+        if target_interval > job_timeout:
+            raise ConfigurationError("target operation interval must not exceed the job timeout")
         if not isinstance(self.retry, RetrySettings):
             raise ConfigurationError("retry must be a RetrySettings instance")
 
@@ -123,6 +129,7 @@ def format_configuration_diagnostics(job: JobSpec, worker: WorkerConfig) -> str:
             f"page_limit={job.page_limit}",
             f"operation_timeout_seconds={worker.operation_timeout_seconds:g}",
             f"job_timeout_seconds={worker.job_timeout_seconds:g}",
+            f"target_min_interval_seconds={worker.target_min_interval_seconds:g}",
             f"retry_max_attempts={worker.retry.max_attempts}",
             f"retry_initial_delay_seconds={worker.retry.initial_delay_seconds:g}",
             f"retry_max_delay_seconds={worker.retry.max_delay_seconds:g}",
@@ -177,4 +184,13 @@ def _require_positive_number(value: float, label: str) -> float:
     number = float(value)
     if not math.isfinite(number) or number <= 0:
         raise ConfigurationError(f"{label} must be a positive finite number")
+    return number
+
+
+def _require_nonnegative_number(value: float, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigurationError(f"{label} must be a nonnegative finite number")
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise ConfigurationError(f"{label} must be a nonnegative finite number")
     return number
