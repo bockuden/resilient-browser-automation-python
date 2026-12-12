@@ -9,6 +9,8 @@ import time
 from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
+from resilient_browser_automation.retry import parse_retry_after
+
 
 class TargetOperationLimiter:
     """Space operation starts and share ``Retry-After`` cooldown per target."""
@@ -18,6 +20,7 @@ class TargetOperationLimiter:
         min_interval_seconds: float,
         *,
         monotonic: Callable[[], float] = time.monotonic,
+        wall_time: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         if (
@@ -29,8 +32,10 @@ class TargetOperationLimiter:
             raise ValueError("min_interval_seconds must be nonnegative and finite")
         self._min_interval_seconds = float(min_interval_seconds)
         self._monotonic = monotonic
+        self._wall_time = wall_time
         self._sleep = sleep
         self._next_start = 0.0
+        self._cooldown_until = 0.0
 
     def ensure_min_interval(self, value: float) -> None:
         """Apply the most conservative interval requested by active jobs."""
@@ -39,12 +44,23 @@ class TargetOperationLimiter:
             raise ValueError("min_interval_seconds must be nonnegative and finite")
         self._min_interval_seconds = max(self._min_interval_seconds, value)
 
+    def extend_cooldown(self, retry_after: str | None, *, fallback_seconds: float = 0.0) -> None:
+        """Extend the target-wide cooldown from a valid server hint."""
+
+        if not math.isfinite(fallback_seconds) or fallback_seconds < 0:
+            raise ValueError("fallback_seconds must be nonnegative and finite")
+        delay = parse_retry_after(retry_after, now=self._wall_time())
+        if delay is None:
+            delay = fallback_seconds
+        if delay > 0:
+            self._cooldown_until = max(self._cooldown_until, self._monotonic() + delay)
+
     async def wait_turn(self) -> None:
         """Wait until this target may start another worker operation."""
 
         while True:
             now = self._monotonic()
-            delay = self._next_start - now
+            delay = max(self._next_start, self._cooldown_until) - now
             if delay <= 0:
                 self._next_start = now + self._min_interval_seconds
                 return

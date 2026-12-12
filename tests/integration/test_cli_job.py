@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from decimal import Decimal
 from urllib.request import urlopen
 
@@ -542,3 +543,71 @@ def test_cli_recovers_from_classified_503_and_429_responses(
     with urlopen(api_url, timeout=5) as response:
         last_attempt = json.loads(response.read())
     assert last_attempt["attempt"] == 4
+
+
+def test_batch_jobs_share_rate_limit_cooldown_for_the_same_origin(
+    test_run: RunContext,
+) -> None:
+    database = test_run.database_path
+    input_path = test_run.storage_dir / "paced-jobs.jsonl"
+    jobs = [
+        {
+            "job_id": "rate-limited",
+            "url": test_run.scenario_url(
+                "rate-limit",
+                total_pages=1,
+                rate_limit_for=1,
+                retry_after_seconds=1,
+            ),
+        },
+        {
+            "job_id": "same-origin-job",
+            "url": test_run.scenario_url("success", total_pages=1),
+        },
+    ]
+    input_path.write_text("".join(json.dumps(job) + "\n" for job in jobs), encoding="utf-8")
+    arguments = [
+        "run-batch",
+        "--input",
+        str(input_path),
+        "--database",
+        str(database),
+        "--max-concurrency",
+        "2",
+        "--max-queued",
+        "1",
+        "--target-min-interval-seconds",
+        "0.1",
+        "--retry-max-attempts",
+        "3",
+        "--retry-initial-delay-seconds",
+        "0.01",
+        "--retry-max-delay-seconds",
+        "0.1",
+        "--output-format",
+        "json",
+    ]
+    started = time.monotonic()
+    result = _run_cli(arguments)
+    elapsed = time.monotonic() - started
+    command = [sys.executable, "-m", "resilient_browser_automation", *arguments]
+    details = _failure_details(command, result)
+
+    assert result.returncode == 0, details
+    assert elapsed >= 0.9, f"the server Retry-After cooldown was not observed: {elapsed:.3f}s"
+    summaries = [json.loads(line) for line in result.stdout.splitlines()]
+    assert {summary["job_id"] for summary in summaries} == {
+        "rate-limited",
+        "same-origin-job",
+    }
+    assert all(summary["outcome"] == "completed" for summary in summaries), details
+
+    async def verify_storage() -> None:
+        store = SQLiteStore(database)
+        for job_id in ("rate-limited", "same-origin-job"):
+            job = await store.get_job(job_id)
+            assert job is not None and job.state is JobState.COMPLETED, details
+            assert await store.get_checkpoint(job_id) == 1, details
+            assert len(await store.get_records(job_id)) == 5, details
+
+    asyncio.run(verify_storage())

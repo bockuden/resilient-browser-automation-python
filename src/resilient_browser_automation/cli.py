@@ -547,6 +547,11 @@ async def _execute_owned(
                         raise TransientTargetError("catalog navigation returned no response")
                     if response.status == 429 or 500 <= response.status <= 599:
                         retry_after = await response.header_value("Retry-After")
+                        if response.status == 429:
+                            target_limiter.extend_cooldown(
+                                retry_after,
+                                fallback_seconds=options.worker.retry.initial_delay_seconds,
+                            )
                         raise TransientTargetError(
                             f"catalog navigation failed: HTTP {response.status}",
                             retry_after=retry_after,
@@ -567,6 +572,10 @@ async def _execute_owned(
                         selectors=options.selectors,
                         on_authentication_required=authenticator.authenticate_if_required,
                         before_operation=target_limiter.wait_turn,
+                        on_rate_limited=lambda retry_after: target_limiter.extend_cooldown(
+                            retry_after,
+                            fallback_seconds=options.worker.retry.initial_delay_seconds,
+                        ),
                     ).extract(
                         page_limit=page_limit,
                         start_page=start_page,

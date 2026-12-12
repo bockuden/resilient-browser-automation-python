@@ -356,6 +356,24 @@ output order follows completion rather than input order. The batch exits with
 status `1` if any line was invalid or any job did not complete successfully;
 invalid command-line settings or an unreadable input file return `64`.
 
+### Target pacing and rate-limit cooldown
+
+Jobs sharing the same normalized HTTP origin share one process-wide limiter.
+Catalog page navigations and pagination clicks wait for the configured
+`--target-min-interval-seconds` (default `0.25` seconds) between operation
+starts. Set it to `0` to disable ordinary pacing. When a catalog operation
+receives HTTP `429`, a valid `Retry-After` value extends that origin's shared
+cooldown; when the header is missing or invalid, the configured initial retry
+delay is shared instead. Retries and other jobs on that origin wait for the
+cooldown to expire. An unrelated origin has an independent schedule and can
+continue during the cooldown.
+
+The limiter covers worker-initiated catalog navigations and pagination
+operations. It does not throttle every browser subresource, login flow, or
+traffic from another process or machine. Use an external coordinator when
+multiple workers must share a rate budget across machines. All limiter waits
+occur inside the job's existing operation and total-job deadlines.
+
 The default selector test IDs match the Test Stand. Supply
 `--catalog-testid`, `--item-testid`, `--item-id-attribute`, `--name-testid`,
 `--price-testid`, and `--next-page-testid` to use another target's markup.
