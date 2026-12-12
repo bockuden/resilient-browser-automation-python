@@ -73,6 +73,17 @@ def test_worker_rejects_invalid_or_incompatible_timeouts(
         )
 
 
+@pytest.mark.parametrize("interval", [-0.1, float("inf"), True])
+def test_worker_rejects_invalid_target_operation_intervals(interval: float) -> None:
+    with pytest.raises(ConfigurationError, match="target minimum operation interval"):
+        WorkerConfig(target_min_interval_seconds=interval)
+
+
+def test_worker_rejects_target_interval_longer_than_job_deadline() -> None:
+    with pytest.raises(ConfigurationError, match="must not exceed the job timeout"):
+        WorkerConfig(job_timeout_seconds=2, target_min_interval_seconds=3)
+
+
 @pytest.mark.parametrize(
     ("attempts", "initial", "maximum", "multiplier"),
     [

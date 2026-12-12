@@ -86,6 +86,8 @@ class CatalogAdapter:
         readiness_timeout_ms: int = 10_000,
         selector_timeout_ms: int = 1_000,
         on_authentication_required: Callable[[Page], Awaitable[None]] | None = None,
+        before_operation: Callable[[], Awaitable[None]] | None = None,
+        on_rate_limited: Callable[[str | None], None] | None = None,
     ) -> None:
         if readiness_timeout_ms <= 0 or selector_timeout_ms <= 0:
             raise ValueError("readiness and selector timeouts must be positive")
@@ -94,6 +96,8 @@ class CatalogAdapter:
         self._readiness_timeout_ms = readiness_timeout_ms
         self._selector_timeout_ms = selector_timeout_ms
         self._on_authentication_required = on_authentication_required
+        self._before_operation = before_operation
+        self._on_rate_limited = on_rate_limited
         self._last_error_response: Response | None = None
         self._fallbacks_used: list[str] = []
         self._page.on("response", self._capture_error_response)
@@ -143,6 +147,8 @@ class CatalogAdapter:
                     )
                 self._last_error_response = None
                 try:
+                    if self._before_operation is not None:
+                        await self._before_operation()
                     await next_page.click()
                 except PlaywrightTimeoutError as error:
                     raise ExtractionContractError(
@@ -187,6 +193,8 @@ class CatalogAdapter:
 
             self._last_error_response = None
             try:
+                if self._before_operation is not None:
+                    await self._before_operation()
                 await next_page.click()
             except PlaywrightTimeoutError as error:
                 raise ExtractionContractError(
@@ -326,6 +334,11 @@ class CatalogAdapter:
                     ):
                         raise PermanentTargetError(message or "catalog request failed permanently")
                     retry_after = await self._last_error_response.header_value("Retry-After")
+                    if (
+                        self._last_error_response.status == 429
+                        and self._on_rate_limited is not None
+                    ):
+                        self._on_rate_limited(retry_after)
                 raise TransientTargetError(
                     message or f"catalog page {page_number} failed to load",
                     retry_after=retry_after,

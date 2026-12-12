@@ -27,6 +27,7 @@ from resilient_browser_automation.config import (
     WorkerConfig,
 )
 from resilient_browser_automation.errors import PermanentTargetError, TransientTargetError
+from resilient_browser_automation.rate_limiting import limiter_for_target
 from resilient_browser_automation.results import JobOutcome
 from resilient_browser_automation.retry import RetryPolicy
 from resilient_browser_automation.storage import JobState, SQLiteStore, StoredJob
@@ -90,6 +91,16 @@ def _positive_float(value: str) -> float:
     return parsed
 
 
+def _nonnegative_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a nonnegative finite number") from error
+    if parsed < 0 or not math.isfinite(parsed):
+        raise argparse.ArgumentTypeError("must be a nonnegative finite number")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level command parser."""
 
@@ -147,6 +158,12 @@ def _add_execution_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--job-timeout-seconds", type=_positive_float, default=300.0)
     parser.add_argument("--operation-timeout-seconds", type=_positive_float, default=30.0)
+    parser.add_argument(
+        "--target-min-interval-seconds",
+        type=_nonnegative_float,
+        default=0.25,
+        help="minimum delay between catalog operations to the same origin (default: 0.25)",
+    )
     parser.add_argument("--retry-max-attempts", type=_positive_integer, default=3)
     parser.add_argument("--retry-initial-delay-seconds", type=_positive_float, default=0.5)
     parser.add_argument("--retry-max-delay-seconds", type=_positive_float, default=30.0)
@@ -205,6 +222,7 @@ def _options_from_args(args: argparse.Namespace) -> _RunOptions:
     worker = WorkerConfig(
         job_timeout_seconds=args.job_timeout_seconds,
         operation_timeout_seconds=args.operation_timeout_seconds,
+        target_min_interval_seconds=args.target_min_interval_seconds,
         retry=RetrySettings(
             max_attempts=args.retry_max_attempts,
             initial_delay_seconds=args.retry_initial_delay_seconds,
@@ -512,8 +530,12 @@ async def _execute_owned(
         await store.set_job_state(job.job_id, JobState.RUNNING)
 
         async def collect_browser_job() -> tuple[str, tuple[str, ...]]:
+            target_limiter = limiter_for_target(
+                job.target.base_url, options.worker.target_min_interval_seconds
+            )
             async with BrowserManager() as browser:
                 async with browser.open_job() as browser_job:
+                    await target_limiter.wait_turn()
                     response = await browser_job.page.goto(navigation_url)
                     authenticator = BrowserAuthenticator(
                         job.target.username,
@@ -525,6 +547,11 @@ async def _execute_owned(
                         raise TransientTargetError("catalog navigation returned no response")
                     if response.status == 429 or 500 <= response.status <= 599:
                         retry_after = await response.header_value("Retry-After")
+                        if response.status == 429:
+                            target_limiter.extend_cooldown(
+                                retry_after,
+                                fallback_seconds=options.worker.retry.initial_delay_seconds,
+                            )
                         raise TransientTargetError(
                             f"catalog navigation failed: HTTP {response.status}",
                             retry_after=retry_after,
@@ -544,6 +571,11 @@ async def _execute_owned(
                         browser_job.page,
                         selectors=options.selectors,
                         on_authentication_required=authenticator.authenticate_if_required,
+                        before_operation=target_limiter.wait_turn,
+                        on_rate_limited=lambda retry_after: target_limiter.extend_cooldown(
+                            retry_after,
+                            fallback_seconds=options.worker.retry.initial_delay_seconds,
+                        ),
                     ).extract(
                         page_limit=page_limit,
                         start_page=start_page,
