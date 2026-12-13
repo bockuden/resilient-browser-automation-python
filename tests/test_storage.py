@@ -66,6 +66,56 @@ def test_failed_page_transaction_commits_neither_rows_nor_checkpoint(tmp_path: P
     asyncio.run(run())
 
 
+def test_cancelled_page_save_waits_for_atomic_commit_before_propagating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        store = await _store(tmp_path / "cancelled-save.sqlite3")
+        entered = threading.Event()
+        release = threading.Event()
+        save_page = store._save_page
+
+        def delayed_save(job_id: str, page_number: int, records: tuple[CatalogRecord, ...]) -> None:
+            entered.set()
+            if not release.wait(timeout=2):
+                raise TimeoutError("test did not release the storage operation")
+            save_page(job_id, page_number, records)
+
+        monkeypatch.setattr(store, "_save_page", delayed_save)
+        save = asyncio.create_task(store.save_page("job-001", 1, (_record("item-001"),)))
+        assert await asyncio.to_thread(entered.wait, 2)
+        save.cancel()
+        await asyncio.sleep(0.02)
+        assert not save.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await save
+
+        assert await store.get_checkpoint("job-001") == 1
+        assert await store.get_records("job-001") == (_record("item-001"),)
+
+    asyncio.run(run())
+
+
+def test_cancelled_job_remains_resumable_from_its_last_committed_page(
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        store = await _store(tmp_path / "resume-cancelled.sqlite3")
+        await store.save_page("job-001", 1, (_record("item-001"),))
+        await store.set_job_state("job-001", JobState.CANCELLED)
+
+        await store.update_page_limit("job-001", 6)
+        await store.set_job_state("job-001", JobState.RUNNING)
+
+        job = await store.get_job("job-001")
+        assert job is not None and job.state is JobState.RUNNING
+        assert job.checkpoint_page == 1
+        assert await store.get_records("job-001") == (_record("item-001"),)
+
+    asyncio.run(run())
+
+
 def test_replaying_a_page_does_not_duplicate_persisted_items(tmp_path: Path) -> None:
     async def run() -> None:
         store = await _store(tmp_path / "worker.sqlite3")

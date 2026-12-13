@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO, Callable, TypeVar
 
 from resilient_browser_automation.catalog import CatalogRecord
 from resilient_browser_automation.config import JobSpec
@@ -23,6 +23,35 @@ _ACTIVE_JOBS: set[tuple[Path, str]] = set()
 _SCHEMA_INITIALIZATION_GUARD = threading.Lock()
 _DATABASE_OWNERSHIP_GUARD = threading.Lock()
 _DATABASE_OWNERS: dict[Path, tuple[BinaryIO, int]] = {}
+_T = TypeVar("_T")
+
+
+async def _run_in_thread(
+    function: Callable[..., _T],
+    *args: Any,
+    on_cancel_success: Callable[[], None] | None = None,
+) -> _T:
+    """Finish an atomic blocking operation before propagating cancellation."""
+
+    operation = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(operation)
+    except asyncio.CancelledError as cancellation:
+        try:
+            await asyncio.shield(operation)
+        except Exception as error:
+            cancellation.add_note(
+                f"The interrupted storage operation also failed ({type(error).__name__})."
+            )
+        else:
+            if on_cancel_success is not None:
+                try:
+                    on_cancel_success()
+                except Exception as error:
+                    cancellation.add_note(
+                        f"Cancellation cleanup also failed ({type(error).__name__})."
+                    )
+        raise cancellation
 
 
 class JobState(StrEnum):
@@ -67,44 +96,49 @@ class SQLiteStore:
     async def initialize(self) -> None:
         """Create the versioned schema, without blocking browser event-loop work."""
 
-        await asyncio.to_thread(self._initialize)
+        await _run_in_thread(self._initialize)
 
     async def create_job(self, job: JobSpec, *, selector_identity: str = "") -> None:
         """Insert an initial pending job with its extraction-selector identity."""
 
-        await asyncio.to_thread(self._create_job, job, selector_identity)
+        await _run_in_thread(self._create_job, job, selector_identity)
 
     async def claim_active_job(self, job_id: str) -> None:
         """Reject a second active delivery of this job in this process."""
 
-        await asyncio.to_thread(self._claim_active_job, job_id)
+        # This only takes a short in-process lock, so keep cancellation atomic
+        # with respect to the claim instead of detaching it to a thread.
+        self._claim_active_job(job_id)
 
     async def release_active_job(self, job_id: str) -> None:
         """Release this process's active-delivery claim."""
 
-        await asyncio.to_thread(self._release_active_job, job_id)
+        self._release_active_job(job_id)
 
     async def acquire_database_ownership(self) -> None:
         """Acquire an OS lock that excludes workers in other processes."""
 
-        await asyncio.to_thread(self._acquire_database_ownership)
+        await _run_in_thread(
+            self._acquire_database_ownership,
+            on_cancel_success=self._release_database_ownership,
+        )
 
     async def release_database_ownership(self) -> None:
         """Release this process's database ownership handle."""
 
-        await asyncio.to_thread(self._release_database_ownership)
+        await _run_in_thread(self._release_database_ownership)
 
     async def set_job_state(self, job_id: str, state: JobState) -> None:
         """Update a job's observable lifecycle state."""
 
-        await asyncio.to_thread(self._set_job_state, job_id, state)
+        await _run_in_thread(self._set_job_state, job_id, state)
 
     async def update_page_limit(self, job_id: str, page_limit: int) -> None:
         """Raise a job's page limit before continuing its checkpoint."""
 
         if isinstance(page_limit, bool) or not isinstance(page_limit, int) or page_limit <= 0:
             raise ValueError("page_limit must be a positive integer")
-        await asyncio.to_thread(self._update_page_limit, job_id, page_limit)
+        await _run_in_thread(self._update_page_limit, job_id, page_limit)
 
     async def save_page(
         self, job_id: str, page_number: int, records: tuple[CatalogRecord, ...]
@@ -113,22 +147,22 @@ class SQLiteStore:
 
         if isinstance(page_number, bool) or not isinstance(page_number, int) or page_number <= 0:
             raise ValueError("page_number must be a positive integer")
-        await asyncio.to_thread(self._save_page, job_id, page_number, records)
+        await _run_in_thread(self._save_page, job_id, page_number, records)
 
     async def get_checkpoint(self, job_id: str) -> int:
         """Return the last committed page, or zero for a job without progress."""
 
-        return await asyncio.to_thread(self._get_checkpoint, job_id)
+        return await _run_in_thread(self._get_checkpoint, job_id)
 
     async def get_job(self, job_id: str) -> StoredJob | None:
         """Return persisted job metadata, if it exists."""
 
-        return await asyncio.to_thread(self._get_job, job_id)
+        return await _run_in_thread(self._get_job, job_id)
 
     async def get_records(self, job_id: str) -> tuple[CatalogRecord, ...]:
         """Load all persisted catalog records in stable item-ID order."""
 
-        return await asyncio.to_thread(self._get_records, job_id)
+        return await _run_in_thread(self._get_records, job_id)
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._path, timeout=self._timeout_seconds)

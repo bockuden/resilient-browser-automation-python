@@ -139,6 +139,19 @@ def test_operation_failure_closes_the_owned_context() -> None:
     asyncio.run(run())
 
 
+def test_cancellation_closes_the_owned_context_before_propagating() -> None:
+    context = FakeContext()
+    job = BrowserJob(cast(Browser, FakeBrowser(context)))
+
+    async def run() -> None:
+        with pytest.raises(asyncio.CancelledError):
+            async with job:
+                raise asyncio.CancelledError
+        assert context.closed
+
+    asyncio.run(run())
+
+
 def test_context_cleanup_failure_does_not_obscure_operation_failure() -> None:
     context = FakeContext(close_error=RuntimeError("context cleanup failed"))
     job = BrowserJob(cast(Browser, FakeBrowser(context)))

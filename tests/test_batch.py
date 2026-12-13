@@ -71,7 +71,10 @@ def test_batch_limits_active_jobs_and_reads_input_incrementally(
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def fake_execute(options: cli._RunOptions) -> tuple[int, dict[str, Any], None]:
+    async def fake_execute(
+        options: cli._RunOptions, *, propagate_cancellation: bool = False
+    ) -> tuple[int, dict[str, Any], None]:
+        del propagate_cancellation
         nonlocal active, max_active
         active += 1
         max_active = max(max_active, active)
@@ -130,7 +133,10 @@ def test_invalid_record_and_job_failure_do_not_cancel_unrelated_jobs(
 
     async def fake_execute(
         options: cli._RunOptions,
+        *,
+        propagate_cancellation: bool = False,
     ) -> tuple[int, dict[str, Any], str | None]:
+        del propagate_cancellation
         await asyncio.sleep(0.01)
         job_id = options.job.job_id
         finished.append(job_id)
@@ -167,6 +173,68 @@ def test_invalid_record_and_job_failure_do_not_cancel_unrelated_jobs(
     assert [line["outcome"] for line in lines].count("completed") == 2
     assert [line["outcome"] for line in lines].count("failed") == 1
     assert "error: target failed" in output.err
+
+
+def test_batch_shutdown_stops_intake_and_cancels_jobs_waiting_on_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    batch_path = tmp_path / "jobs.jsonl"
+    _write_batch(
+        batch_path,
+        [
+            {"job_id": f"job-{index}", "url": f"https://catalog.example/{index}"}
+            for index in range(20)
+        ],
+    )
+    active = asyncio.Event()
+    cleaned = asyncio.Event()
+    calls = 0
+
+    async def fake_execute(
+        options: cli._RunOptions, *, propagate_cancellation: bool = False
+    ) -> tuple[int, dict[str, Any], str | None]:
+        del options
+        assert propagate_cancellation
+        nonlocal calls
+        calls += 1
+        active.set()
+        try:
+            await asyncio.Future[None]()
+        finally:
+            cleaned.set()
+        raise AssertionError("the active job unexpectedly completed")
+
+    monkeypatch.setattr(cli, "_execute", fake_execute)
+    args = cli.build_parser().parse_args(
+        [
+            "run-batch",
+            "--input",
+            str(batch_path),
+            "--max-concurrency",
+            "1",
+            "--max-queued",
+            "1",
+            "--database",
+            str(tmp_path / "jobs.sqlite3"),
+            "--output-format",
+            "json",
+        ]
+    )
+    shutdown_requested = asyncio.Event()
+
+    async def run() -> None:
+        batch = asyncio.create_task(cli._execute_batch(args, shutdown_requested=shutdown_requested))
+        await asyncio.wait_for(active.wait(), timeout=2)
+        await asyncio.sleep(0.02)
+        shutdown_requested.set()
+        await asyncio.sleep(0.02)
+        batch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await batch
+
+    asyncio.run(run())
+    assert calls == 1
+    assert cleaned.is_set()
 
 
 def test_concurrent_jobs_use_separate_browser_scopes_and_persist_independently(
