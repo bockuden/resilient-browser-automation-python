@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from types import TracebackType
 
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
+
+_CLEANUP_TIMEOUT_SECONDS = 5.0
+
+
+async def _bounded_cleanup(cleanup: Callable[[], Awaitable[object | None]]) -> None:
+    async with asyncio.timeout(_CLEANUP_TIMEOUT_SECONDS):
+        await cleanup()
 
 
 class BrowserJob:
@@ -57,7 +65,7 @@ class BrowserJob:
         self._page = None
         if context is not None:
             try:
-                await context.close()
+                await _bounded_cleanup(context.close)
             except BaseException as cleanup_error:
                 if exc is None:
                     raise
@@ -121,7 +129,7 @@ class BrowserManager:
         cleanup_errors: list[tuple[str, BaseException]] = []
         for name, close in resources:
             try:
-                await close()
+                await _bounded_cleanup(close)
             except BaseException as cleanup_error:
                 if exc is not None:
                     _add_cleanup_note(exc, cleanup_error, name)
@@ -139,7 +147,7 @@ async def _cleanup_preserving_error(
     cleanup: Callable[[], Awaitable[object | None]], original_error: BaseException
 ) -> None:
     try:
-        await cleanup()
+        await _bounded_cleanup(cleanup)
     except BaseException as cleanup_error:
         _add_cleanup_note(original_error, cleanup_error, "partially initialized resource")
 

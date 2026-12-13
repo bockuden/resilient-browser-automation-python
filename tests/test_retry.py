@@ -168,6 +168,37 @@ def test_total_job_deadline_cancels_an_operation() -> None:
         asyncio.run(policy.run(operation))
 
 
+def test_cancellation_during_retry_wait_is_not_retried() -> None:
+    async def run() -> None:
+        waiting = asyncio.Event()
+        attempts = 0
+
+        async def sleep(delay: float) -> None:
+            del delay
+            waiting.set()
+            await asyncio.Future[None]()
+
+        async def operation() -> None:
+            nonlocal attempts
+            attempts += 1
+            raise TransientTargetError("temporary")
+
+        policy = RetryPolicy(
+            RetrySettings(max_attempts=3, initial_delay_seconds=1),
+            job_timeout_seconds=10,
+            sleep=sleep,
+            random_value=lambda: 1,
+        )
+        task = asyncio.create_task(policy.run(operation))
+        await waiting.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert attempts == 1
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("error", [PermanentTargetError("not found"), asyncio.CancelledError()])
 def test_permanent_errors_and_cancellation_are_never_retried(
     error: BaseException,

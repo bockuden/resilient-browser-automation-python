@@ -322,6 +322,29 @@ stderr. Exit status is `0` for complete success, `2` when the page limit leaves
 the job incomplete, `1` for execution failure, `64` for invalid input, and
 `130` for cancellation.
 
+### Graceful shutdown and cancellation
+
+Use `--shutdown-grace-seconds` to set how long the worker may finish active
+work after a shutdown signal (default `10`). The worker stops reading new batch
+input immediately, lets already accepted jobs finish during the grace period,
+then cancels remaining jobs. A repeated shutdown signal skips the rest of the
+grace period. A job that finishes inside the grace period keeps its normal
+outcome; cancelled jobs return exit status `130` and are resumable with
+`--resume`.
+
+On Windows, Ctrl+C (`SIGINT`) and Ctrl+Break (`SIGBREAK`) request shutdown. On
+POSIX, Ctrl+C (`SIGINT`) and `SIGTERM` do so. After the grace period, owned
+browser context, browser, and driver cleanup are each bounded to five seconds;
+SQLite calls finish or roll back their atomic transaction before cancellation
+is propagated, with a five-second busy timeout. The documented upper bound is
+the configured grace period plus 25 seconds for finalization, excluding OS
+scheduling delays.
+
+Page records and their checkpoint commit in one SQLite transaction. If
+cancellation arrives during a commit, the worker waits for that transaction to
+finish, then marks the job cancelled and propagates cancellation. The committed
+page is therefore either wholly present or absent and can be resumed safely.
+
 ### Run a bounded batch
 
 `run-batch` reads one UTF-8 JSON object per line. Each object needs a stable

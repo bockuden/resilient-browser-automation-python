@@ -7,11 +7,12 @@ import asyncio
 import json
 import math
 import os
+import signal
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Never
+from typing import Any, Never, TypeVar, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -36,6 +37,8 @@ _INVALID_INPUT = 64
 _EXECUTION_FAILURE = 1
 _INCOMPLETE = 2
 _CANCELLED = 130
+_CLEANUP_BOUND_SECONDS = 25.0
+_T = TypeVar("_T")
 
 
 class _InvalidInputError(Exception):
@@ -159,6 +162,12 @@ def _add_execution_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--job-timeout-seconds", type=_positive_float, default=300.0)
     parser.add_argument("--operation-timeout-seconds", type=_positive_float, default=30.0)
     parser.add_argument(
+        "--shutdown-grace-seconds",
+        type=_nonnegative_float,
+        default=10.0,
+        help="time to finish active work after a shutdown signal (default: 10)",
+    )
+    parser.add_argument(
         "--target-min-interval-seconds",
         type=_nonnegative_float,
         default=0.25,
@@ -280,7 +289,9 @@ def _options_from_batch_record(
         raise ConfigurationError(f"invalid job record on line {line_number}: {error}") from error
 
 
-async def _execute_batch(args: argparse.Namespace) -> int:
+async def _execute_batch(
+    args: argparse.Namespace, *, shutdown_requested: asyncio.Event | None = None
+) -> int:
     """Run JSON Lines input with fixed workers and a bounded queue."""
 
     try:
@@ -291,14 +302,50 @@ async def _execute_batch(args: argparse.Namespace) -> int:
     queue: asyncio.Queue[_BatchEntry | None] = asyncio.Queue(maxsize=args.max_queued)
     had_errors = False
 
+    async def read_line() -> str:
+        operation = asyncio.create_task(asyncio.to_thread(input_file.readline))
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.shield(operation)
+            except Exception:
+                pass
+            raise
+
+    async def enqueue(entry: _BatchEntry | None) -> bool:
+        if shutdown_requested is None or entry is None:
+            await queue.put(entry)
+            return True
+        put_task = asyncio.create_task(queue.put(entry))
+        shutdown_task = asyncio.create_task(shutdown_requested.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {put_task, shutdown_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+        except BaseException:
+            put_task.cancel()
+            shutdown_task.cancel()
+            await asyncio.gather(put_task, shutdown_task, return_exceptions=True)
+            raise
+        if put_task in done:
+            shutdown_task.cancel()
+            await asyncio.gather(shutdown_task, return_exceptions=True)
+            return True
+        put_task.cancel()
+        await asyncio.gather(put_task, return_exceptions=True)
+        return False
+
     async def produce() -> None:
         nonlocal had_errors
         try:
             with input_file:
                 line_number = 0
-                while True:
-                    line = await asyncio.to_thread(input_file.readline)
+                while shutdown_requested is None or not shutdown_requested.is_set():
+                    line = await read_line()
                     if line == "":
+                        break
+                    if shutdown_requested is not None and shutdown_requested.is_set():
                         break
                     line_number += 1
                     if not line.strip():
@@ -310,7 +357,8 @@ async def _execute_batch(args: argparse.Namespace) -> int:
                     except (json.JSONDecodeError, ConfigurationError) as error:
                         had_errors = True
                         entry = _BatchEntry(line_number, None, str(error))
-                    await queue.put(entry)
+                    if not await enqueue(entry):
+                        break
         except (OSError, UnicodeError) as error:
             had_errors = True
             _write_batch_diagnostic(f"cannot read batch input {args.input}: {error}")
@@ -343,7 +391,9 @@ async def _execute_batch(args: argparse.Namespace) -> int:
                     _write_batch_output(args, summary, entry.error)
                     continue
                 try:
-                    exit_code, summary, diagnostic = await _execute(entry.options)
+                    exit_code, summary, diagnostic = await _execute(
+                        entry.options, propagate_cancellation=True
+                    )
                 except Exception as error:
                     exit_code = _EXECUTION_FAILURE
                     diagnostic = str(error) or type(error).__name__
@@ -360,10 +410,19 @@ async def _execute_batch(args: argparse.Namespace) -> int:
             finally:
                 queue.task_done()
 
+    producer = asyncio.create_task(produce())
     consumers = [asyncio.create_task(consume()) for _ in range(args.max_concurrency)]
-    await produce()
-    await queue.join()
-    await asyncio.gather(*consumers)
+    tasks = [producer, *consumers]
+    try:
+        await producer
+        await queue.join()
+        await asyncio.gather(*consumers)
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     return _EXECUTION_FAILURE if had_errors else 0
 
 
@@ -414,7 +473,9 @@ def _selector_identity(selectors: CatalogSelectors) -> str:
     return json.dumps(asdict(selectors), sort_keys=True, separators=(",", ":"))
 
 
-async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | None]:
+async def _execute(
+    options: _RunOptions, *, propagate_cancellation: bool = False
+) -> tuple[int, dict[str, Any], str | None]:
     store = SQLiteStore(options.database)
     claimed = False
     owned = False
@@ -423,6 +484,10 @@ async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | Non
         claimed = True
         await store.acquire_database_ownership()
         owned = True
+    except asyncio.CancelledError:
+        if claimed:
+            await store.release_active_job(options.job.job_id)
+        raise
     except Exception as error:
         if claimed:
             await store.release_active_job(options.job.job_id)
@@ -439,7 +504,7 @@ async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | Non
         )
 
     try:
-        return await _execute_owned(options, store)
+        return await _execute_owned(options, store, propagate_cancellation=propagate_cancellation)
     finally:
         try:
             if owned:
@@ -450,10 +515,14 @@ async def _execute(options: _RunOptions) -> tuple[int, dict[str, Any], str | Non
 
 
 async def _execute_owned(
-    options: _RunOptions, store: SQLiteStore
+    options: _RunOptions,
+    store: SQLiteStore,
+    *,
+    propagate_cancellation: bool = False,
 ) -> tuple[int, dict[str, Any], str | None]:
     job = options.job
     created = False
+    new_job_insert_started = False
     outcome = JobOutcome.FAILED
     end_reason: str | None = None
     selector_fallbacks: tuple[str, ...] = ()
@@ -523,6 +592,7 @@ async def _execute_owned(
                     f"job {job.job_id!r} already exists with state "
                     f"{stored_job.state.value}; pass --resume to continue it"
                 )
+            new_job_insert_started = True
             await store.create_job(job, selector_identity=selector_identity)
             page_limit = job.page_limit
             start_page = 1
@@ -602,8 +672,15 @@ async def _execute_owned(
         outcome = JobOutcome.CANCELLED
         exit_code = _CANCELLED
         error_message = "job cancelled"
+        if new_job_insert_started and not created:
+            try:
+                created = await store.get_job(job.job_id) is not None
+            except Exception:
+                created = False
         if created:
             await asyncio.shield(store.set_job_state(job.job_id, JobState.CANCELLED))
+        if propagate_cancellation:
+            raise
     except Exception as error:
         outcome = JobOutcome.FAILED
         exit_code = _EXECUTION_FAILURE
@@ -616,7 +693,7 @@ async def _execute_owned(
 
     checkpoint_page = 0
     item_count = 0
-    if created:
+    if created and outcome is not JobOutcome.CANCELLED:
         try:
             checkpoint_page = await store.get_checkpoint(job.job_id)
             item_count = len(await store.get_records(job.job_id))
@@ -698,6 +775,36 @@ def _resume_navigation_url(
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
+async def _wait_for_shutdown(
+    work: asyncio.Task[_T],
+    shutdown_requested: asyncio.Event,
+    force_shutdown: asyncio.Event,
+    grace_seconds: float,
+) -> _T:
+    """Allow work a grace interval after shutdown, then cancel and await it."""
+
+    requested = asyncio.create_task(shutdown_requested.wait())
+    forced = asyncio.create_task(force_shutdown.wait())
+    try:
+        done, _ = await asyncio.wait({work, requested}, return_when=asyncio.FIRST_COMPLETED)
+        if work in done:
+            return await work
+        done, _ = await asyncio.wait(
+            {work, forced},
+            timeout=grace_seconds,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if work in done:
+            return await work
+        work.cancel()
+        return await work
+    finally:
+        for waiter in (requested, forced):
+            if not waiter.done():
+                waiter.cancel()
+        await asyncio.gather(requested, forced, return_exceptions=True)
+
+
 def _write_output(
     output_format: str,
     summary: dict[str, Any],
@@ -718,6 +825,64 @@ def _write_output(
     print(f"Database: {summary['database']}")
 
 
+async def _run_command(
+    args: argparse.Namespace, options: _RunOptions | None
+) -> tuple[int, dict[str, Any] | None, str | None]:
+    """Run a CLI command with signal-aware intake stop and bounded grace."""
+
+    loop = asyncio.get_running_loop()
+    shutdown_requested = asyncio.Event()
+    force_shutdown = asyncio.Event()
+    signal_count = 0
+    original_handlers: dict[int, Any] = {}
+
+    def handle_shutdown(signum: int, frame: object) -> None:
+        del frame
+        nonlocal signal_count
+        signal_count += 1
+        event = shutdown_requested if signal_count == 1 else force_shutdown
+        loop.call_soon_threadsafe(event.set)
+
+    supported_signals = [signal.SIGINT]
+    for name in ("SIGTERM", "SIGBREAK"):
+        signum = getattr(signal, name, None)
+        if signum is not None and signum not in supported_signals:
+            supported_signals.append(signum)
+    for signum in supported_signals:
+        try:
+            original_handlers[signum] = signal.getsignal(signum)
+            signal.signal(signum, handle_shutdown)
+        except (OSError, ValueError):
+            original_handlers.pop(signum, None)
+
+    if args.command == "run-batch":
+        work: asyncio.Task[Any] = asyncio.create_task(
+            _execute_batch(args, shutdown_requested=shutdown_requested)
+        )
+    else:
+        if options is None:
+            raise AssertionError("single-job command requires parsed run options")
+        work = asyncio.create_task(_execute(options))
+
+    try:
+        result = await _wait_for_shutdown(
+            work,
+            shutdown_requested,
+            force_shutdown,
+            args.shutdown_grace_seconds,
+        )
+    except asyncio.CancelledError:
+        if args.command == "run-batch":
+            return _CANCELLED, None, "batch cancelled after shutdown grace period"
+        raise
+    finally:
+        for signum, handler in original_handlers.items():
+            signal.signal(signum, handler)
+    if args.command == "run-batch":
+        return cast(int, result), None, None
+    return cast(tuple[int, dict[str, Any], str | None], result)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run a catalog job or a bounded batch and return a stable exit status."""
 
@@ -725,14 +890,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         if args.command == "run-batch":
-            try:
-                return asyncio.run(_execute_batch(args))
-            except (ConfigurationError, ValueError) as error:
-                print(f"error: {error}", file=sys.stderr)
-                return _INVALID_INPUT
-            except KeyboardInterrupt:
-                print("error: batch cancelled", file=sys.stderr)
-                return _CANCELLED
+            exit_code, _, diagnostic = asyncio.run(_run_command(args, None))
+            _write_batch_diagnostic(diagnostic)
+            return exit_code
         options = _options_from_args(args)
     except _InvalidInputError as error:
         print(f"error: {error}", file=sys.stderr)
@@ -742,10 +902,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _INVALID_INPUT
 
     try:
-        exit_code, summary, diagnostic = asyncio.run(_execute(options))
+        exit_code, summary, diagnostic = asyncio.run(_run_command(args, options))
     except KeyboardInterrupt:
         summary = _summary(options.job, options.database, outcome=JobOutcome.CANCELLED)
         diagnostic = "job cancelled"
         exit_code = _CANCELLED
+    except (ConfigurationError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return _INVALID_INPUT
+    if summary is None:
+        return exit_code
     _write_output(options.output_format, summary, diagnostic)
     return exit_code
