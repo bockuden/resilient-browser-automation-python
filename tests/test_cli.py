@@ -14,6 +14,7 @@ import resilient_browser_automation.cli as cli
 from resilient_browser_automation.catalog import CatalogSelectors
 from resilient_browser_automation.cli import _write_output, main
 from resilient_browser_automation.config import JobSpec, TargetConfig
+from resilient_browser_automation.errors import BrowserInfrastructureError, ErrorCode
 from resilient_browser_automation.storage import JobState, SQLiteStore
 
 
@@ -41,6 +42,77 @@ def test_module_reports_package_version() -> None:
 
     assert result.returncode == 0
     assert result.stdout.strip() == "resilient-browser-automation 0.1.0"
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("Target page, context or browser has been closed", True),
+        ("Browser has been closed", True),
+        ("net::ERR_CONNECTION_REFUSED", False),
+    ],
+)
+def test_playwright_error_classifier_separates_browser_loss_from_target_failure(
+    message: str, expected: bool
+) -> None:
+    from playwright.async_api import Error as PlaywrightError
+
+    assert cli._is_browser_loss_error(PlaywrightError(message)) is expected
+
+
+def test_browser_restart_budget_is_nonnegative_and_defaults_to_two() -> None:
+    defaults = cli.build_parser().parse_args(["run", "--url", "https://catalog.example/items"])
+    disabled = cli.build_parser().parse_args(
+        [
+            "run",
+            "--url",
+            "https://catalog.example/items",
+            "--browser-restart-max-attempts",
+            "0",
+        ]
+    )
+    assert defaults.browser_restart_max_attempts == 2
+    assert disabled.browser_restart_max_attempts == 0
+
+
+def test_exhausted_browser_restart_budget_has_a_clear_failure_category(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class LostBrowserManager:
+        async def __aenter__(self) -> LostBrowserManager:
+            raise BrowserInfrastructureError("injected browser process loss")
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+    monkeypatch.setattr(cli, "BrowserManager", LostBrowserManager)
+    database = tmp_path / "browser-restart-budget.sqlite3"
+    exit_code = main(
+        [
+            "run",
+            "--url",
+            "https://catalog.example/items",
+            "--job-id",
+            "browser-restart-budget",
+            "--database",
+            str(database),
+            "--browser-restart-max-attempts",
+            "1",
+            "--output-format",
+            "json",
+        ]
+    )
+
+    output = capsys.readouterr()
+    summary = json.loads(output.out)
+    assert exit_code == 1
+    assert summary["outcome"] == "failed"
+    assert summary["error_code"] == ErrorCode.BROWSER_INFRASTRUCTURE.value
+    assert summary["browser_restarts"] == 1
+    assert "restart budget exhausted after 1 restart(s)" in summary["error"]
+    assert "injected browser process loss" in summary["error"]
 
 
 def test_invalid_command_input_has_a_distinct_exit_code(

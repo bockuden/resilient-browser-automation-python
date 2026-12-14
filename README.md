@@ -151,6 +151,22 @@ Use one manager per worker session and one job scope per active job. The
 integration suite opens the local Test Stand with Chromium and checks context
 isolation without relying on third-party websites.
 
+The CLI creates a separate manager for each job. A lost context or disconnected
+Chromium process is classified as a browser infrastructure failure, separate
+from an HTTP failure returned by the target. The CLI restarts that job up to
+`--browser-restart-max-attempts` times (default `2`) and reloads its committed
+SQLite checkpoint before collecting again. A page already committed before a
+context loss may be visited again when the target cannot load a page directly,
+but its records are idempotently upserted and its checkpoint is not moved
+backward. The JSON summary reports `browser_restarts` and a stable `error_code`;
+exhaustion uses `browser_infrastructure`. A value of `0` disables restarts.
+
+Browser processes are owned per CLI job rather than shared by batch workers, so
+one job's browser failure cannot invalidate another job's context. Each job has
+its own finite restart budget. A restart starts a fresh collection attempt with
+the configured job timeout; the worst-case collection duration therefore grows
+with the configured restart count.
+
 The CLI reads optional target credentials from `RBA_TARGET_USERNAME` and
 `RBA_TARGET_PASSWORD`. When a protected target redirects to its login page, it
 submits the form in the job's browser context. Keep passwords in the process
