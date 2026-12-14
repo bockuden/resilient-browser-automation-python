@@ -13,7 +13,8 @@ from urllib.request import urlopen
 
 import pytest
 
-from resilient_browser_automation import CatalogRecord
+import resilient_browser_automation.cli as cli
+from resilient_browser_automation import BrowserJob, BrowserManager, CatalogRecord
 from resilient_browser_automation.storage import JobState, SQLiteStore
 from resilient_browser_automation.test_runs import TestRun as RunContext
 
@@ -125,6 +126,73 @@ def test_cli_runs_catalog_and_persists_records(test_run: RunContext) -> None:
         )
 
     asyncio.run(assert_persisted_results())
+
+
+def test_cli_recovers_from_controlled_context_loss_without_duplicate_records(
+    test_run: RunContext, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = test_run.storage_dir / "context-loss-recovery.sqlite3"
+    job_id = "context-loss-recovery"
+    target_url = test_run.scenario_url("success", total_pages=3)
+    jobs: list[BrowserJob] = []
+    original_open_job = BrowserManager.open_job
+    original_save_page = SQLiteStore.save_page
+    context_terminated = False
+
+    def track_job(manager: BrowserManager) -> BrowserJob:
+        job = original_open_job(manager)
+        jobs.append(job)
+        return job
+
+    async def terminate_context_after_first_commit(
+        store: SQLiteStore,
+        current_job_id: str,
+        page_number: int,
+        records: tuple[CatalogRecord, ...],
+    ) -> None:
+        nonlocal context_terminated
+        await original_save_page(store, current_job_id, page_number, records)
+        if current_job_id == job_id and page_number == 1 and not context_terminated:
+            context_terminated = True
+            await jobs[-1].context.close()
+
+    monkeypatch.setattr(BrowserManager, "open_job", track_job)
+    monkeypatch.setattr(SQLiteStore, "save_page", terminate_context_after_first_commit)
+
+    exit_code = cli.main(
+        [
+            "run",
+            "--url",
+            target_url,
+            "--job-id",
+            job_id,
+            "--database",
+            str(database),
+            "--page-limit",
+            "3",
+            "--output-format",
+            "json",
+        ]
+    )
+    output = capsys.readouterr()
+    assert exit_code == 0, output.err
+    summary = json.loads(output.out)
+    assert context_terminated
+    assert summary["outcome"] == "completed"
+    assert summary["browser_restarts"] == 1
+    assert summary["checkpoint_page"] == 3
+    assert summary["item_count"] == 15
+
+    async def assert_exact_dataset() -> None:
+        store = SQLiteStore(database)
+        job = await store.get_job(job_id)
+        records = await store.get_records(job_id)
+        assert job is not None and job.state is JobState.COMPLETED
+        assert job.checkpoint_page == 3
+        assert len(records) == 15
+        assert len({record.item_id for record in records}) == 15
+
+    asyncio.run(assert_exact_dataset())
 
 
 def test_cli_persists_cross_page_duplicates_by_stable_id(test_run: RunContext) -> None:
