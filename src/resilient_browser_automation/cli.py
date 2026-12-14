@@ -16,6 +16,8 @@ from typing import Any, Never, TypeVar, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
+from playwright.async_api import Error as PlaywrightError
+
 from resilient_browser_automation import __version__
 from resilient_browser_automation.authentication import BrowserAuthenticator
 from resilient_browser_automation.browser import BrowserManager
@@ -27,7 +29,14 @@ from resilient_browser_automation.config import (
     TargetConfig,
     WorkerConfig,
 )
-from resilient_browser_automation.errors import PermanentTargetError, TransientTargetError
+from resilient_browser_automation.errors import (
+    AutomationError,
+    BrowserInfrastructureError,
+    BrowserRestartBudgetExceeded,
+    ErrorCode,
+    PermanentTargetError,
+    TransientTargetError,
+)
 from resilient_browser_automation.rate_limiting import limiter_for_target
 from resilient_browser_automation.results import JobOutcome
 from resilient_browser_automation.retry import RetryPolicy
@@ -64,6 +73,7 @@ class _RunOptions:
     resume_page_parameter: str | None
     resume_drop_query_parameters: tuple[str, ...]
     resume_allow_query_changes: tuple[str, ...]
+    browser_restart_max_attempts: int = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +91,16 @@ def _positive_integer(value: str) -> int:
         raise argparse.ArgumentTypeError("must be a positive integer") from error
     if parsed <= 0:
         raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def _nonnegative_integer(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer") from error
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer")
     return parsed
 
 
@@ -177,6 +197,12 @@ def _add_execution_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--retry-initial-delay-seconds", type=_positive_float, default=0.5)
     parser.add_argument("--retry-max-delay-seconds", type=_positive_float, default=30.0)
     parser.add_argument("--retry-multiplier", type=_positive_float, default=2.0)
+    parser.add_argument(
+        "--browser-restart-max-attempts",
+        type=_nonnegative_integer,
+        default=2,
+        help="maximum browser infrastructure restarts per job (default: 2)",
+    )
     parser.add_argument("--login-max-attempts", type=_positive_integer, default=2)
     parser.add_argument("--output-format", choices=("human", "json"), default="human")
     parser.add_argument("--catalog-testid", default="catalog")
@@ -251,6 +277,7 @@ def _options_from_args(args: argparse.Namespace) -> _RunOptions:
         args.resume_page_parameter,
         tuple(args.resume_drop_query_parameter),
         tuple(args.resume_allow_query_change),
+        args.browser_restart_max_attempts,
     )
 
 
@@ -453,6 +480,8 @@ def _summary(
     item_count: int = 0,
     end_reason: str | None = None,
     error: str | None = None,
+    error_code: ErrorCode | None = None,
+    browser_restarts: int = 0,
     selector_fallbacks: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     return {
@@ -465,12 +494,30 @@ def _summary(
         "end_reason": end_reason,
         "database": str(database),
         "error": error,
+        "error_code": error_code.value if error_code is not None else None,
+        "browser_restarts": browser_restarts,
         "selector_fallbacks": list(selector_fallbacks),
     }
 
 
 def _selector_identity(selectors: CatalogSelectors) -> str:
     return json.dumps(asdict(selectors), sort_keys=True, separators=(",", ":"))
+
+
+def _is_browser_loss_error(error: PlaywrightError) -> bool:
+    """Recognize Playwright's explicit closed-target and disconnected-driver errors."""
+
+    message = str(error).casefold()
+    return any(
+        marker in message
+        for marker in (
+            "target page, context or browser has been closed",
+            "browser has been closed",
+            "context has been closed",
+            "connection closed",
+            "browser disconnected",
+        )
+    )
 
 
 async def _execute(
@@ -527,6 +574,8 @@ async def _execute_owned(
     end_reason: str | None = None
     selector_fallbacks: tuple[str, ...] = ()
     error_message: str | None = None
+    error_code: ErrorCode | None = None
+    browser_restarts = 0
     exit_code = _EXECUTION_FAILURE
 
     try:
@@ -655,11 +704,40 @@ async def _execute_owned(
                     return result.end_reason.value, result.fallbacks_used
             raise AssertionError("browser job exited without a collection result")
 
-        end_reason, selector_fallbacks = await RetryPolicy(
-            options.worker.retry,
-            job_timeout_seconds=options.worker.job_timeout_seconds,
-            operation_timeout_seconds=options.worker.operation_timeout_seconds,
-        ).run(collect_browser_job)
+        while True:
+            try:
+                end_reason, selector_fallbacks = await RetryPolicy(
+                    options.worker.retry,
+                    job_timeout_seconds=options.worker.job_timeout_seconds,
+                    operation_timeout_seconds=options.worker.operation_timeout_seconds,
+                ).run(collect_browser_job)
+                break
+            except (BrowserInfrastructureError, PlaywrightError) as error:
+                if isinstance(error, PlaywrightError):
+                    if not _is_browser_loss_error(error):
+                        raise
+                    playwright_error = error
+                    error = BrowserInfrastructureError("browser process or job context was lost")
+                    error.__cause__ = playwright_error
+                if browser_restarts >= options.browser_restart_max_attempts:
+                    raise BrowserRestartBudgetExceeded(
+                        "browser infrastructure restart budget exhausted "
+                        f"after {browser_restarts} restart(s): {error}"
+                    ) from error
+                browser_restarts += 1
+                checkpoint_page = await store.get_checkpoint(job.job_id)
+                start_page = checkpoint_page + 1
+                initial_page = start_page if options.resume_page_parameter else 1
+                if options.resume_page_parameter:
+                    navigation_url = _resume_navigation_url(
+                        job.target_url,
+                        dropped_parameters=set(options.resume_drop_query_parameters),
+                        page_parameter=options.resume_page_parameter,
+                        page_number=start_page,
+                    )
+                else:
+                    navigation_url = job.target_url
+                await asyncio.sleep(min(0.1 * 2 ** (browser_restarts - 1), 1.0))
         if end_reason == "page_limit":
             outcome = JobOutcome.INCOMPLETE
             exit_code = _INCOMPLETE
@@ -685,6 +763,8 @@ async def _execute_owned(
         outcome = JobOutcome.FAILED
         exit_code = _EXECUTION_FAILURE
         error_message = str(error) or type(error).__name__
+        if isinstance(error, AutomationError):
+            error_code = error.code
         if created:
             try:
                 await store.set_job_state(job.job_id, JobState.FAILED)
@@ -712,6 +792,8 @@ async def _execute_owned(
             item_count=item_count,
             end_reason=end_reason,
             error=error_message,
+            error_code=error_code,
+            browser_restarts=browser_restarts,
             selector_fallbacks=selector_fallbacks,
         ),
         error_message,
