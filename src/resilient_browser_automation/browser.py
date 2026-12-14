@@ -6,7 +6,18 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from types import TracebackType
 
-from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
+from playwright.async_api import (
+    Browser,
+    BrowserContext,
+    Page,
+    Playwright,
+    async_playwright,
+)
+from playwright.async_api import (
+    Error as PlaywrightError,
+)
+
+from resilient_browser_automation.errors import BrowserInfrastructureError
 
 _CLEANUP_TIMEOUT_SECONDS = 5.0
 
@@ -97,11 +108,18 @@ class BrowserManager:
     async def __aenter__(self) -> BrowserManager:
         if self._playwright is not None or self._browser is not None:
             raise RuntimeError("browser manager is already active")
-        playwright = await async_playwright().start()
+        try:
+            playwright = await async_playwright().start()
+        except PlaywrightError as error:
+            raise BrowserInfrastructureError("Playwright driver failed to start") from error
         try:
             browser = await playwright.chromium.launch(headless=self._headless)
         except BaseException as initialization_error:
             await _cleanup_preserving_error(playwright.stop, initialization_error)
+            if isinstance(initialization_error, PlaywrightError):
+                raise BrowserInfrastructureError("Chromium process failed to launch") from (
+                    initialization_error
+                )
             raise
         self._playwright = playwright
         self._browser = browser

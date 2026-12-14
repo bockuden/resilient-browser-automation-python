@@ -21,6 +21,8 @@ from resilient_browser_automation.config import (
 from resilient_browser_automation.errors import (
     AuthenticationError,
     AutomationError,
+    BrowserInfrastructureError,
+    BrowserRestartBudgetExceeded,
     ErrorCode,
     ExtractionContractError,
     JobDeadlineExceeded,
@@ -39,6 +41,8 @@ __all__ = [
     "AutomationError",
     "BrowserAuthenticator",
     "BrowserJob",
+    "BrowserInfrastructureError",
+    "BrowserRestartBudgetExceeded",
     "BrowserManager",
     "CatalogAdapter",
     "CatalogEndReason",

@@ -7,9 +7,11 @@ from typing import cast
 
 import pytest
 from playwright.async_api import Browser, BrowserContext, Page, Playwright
+from playwright.async_api import Error as PlaywrightError
 
 import resilient_browser_automation.browser as browser_module
 from resilient_browser_automation.browser import BrowserJob, BrowserManager
+from resilient_browser_automation.errors import BrowserInfrastructureError, ErrorCode
 
 
 class InitializationFailure(RuntimeError):
@@ -106,6 +108,25 @@ def test_launch_failure_stops_partially_initialized_playwright(
         assert playwright.stopped
         with pytest.raises(RuntimeError, match="not active"):
             _ = manager.browser
+
+    asyncio.run(run())
+
+
+def test_playwright_launch_failure_has_browser_infrastructure_category(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    playwright = FakePlaywright(PlaywrightError("browser launch failed"))
+    monkeypatch.setattr(
+        browser_module,
+        "async_playwright",
+        lambda: FakePlaywrightStarter(playwright),
+    )
+
+    async def run() -> None:
+        with pytest.raises(BrowserInfrastructureError, match="failed to launch") as raised:
+            await BrowserManager().__aenter__()
+        assert raised.value.code is ErrorCode.BROWSER_INFRASTRUCTURE
+        assert playwright.stopped
 
     asyncio.run(run())
 

@@ -13,6 +13,7 @@ class ErrorCode(StrEnum):
     JOB_DEADLINE_EXCEEDED = "job_deadline_exceeded"
     AUTHENTICATION = "authentication"
     EXTRACTION_CONTRACT = "extraction_contract"
+    BROWSER_INFRASTRUCTURE = "browser_infrastructure"
     STORAGE = "storage"
 
 
@@ -70,3 +71,14 @@ class StorageError(AutomationError):
 
     code = ErrorCode.STORAGE
     retryable = False
+
+
+class BrowserInfrastructureError(AutomationError):
+    """A browser process or job context was lost independently of the target."""
+
+    code = ErrorCode.BROWSER_INFRASTRUCTURE
+    retryable = False
+
+
+class BrowserRestartBudgetExceeded(BrowserInfrastructureError):
+    """The browser infrastructure failed after all configured restarts were used."""
