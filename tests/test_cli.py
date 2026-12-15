@@ -115,6 +115,110 @@ def test_exhausted_browser_restart_budget_has_a_clear_failure_category(
     assert "injected browser process loss" in summary["error"]
 
 
+def test_cli_event_log_correlates_a_run_without_query_or_credential_values(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailedBrowserManager:
+        async def __aenter__(self) -> FailedBrowserManager:
+            raise RuntimeError(
+                "navigation failed at https://user:pass@catalog.example/items?token=query-secret "
+                "password=environment-password-secret; Cookie: session=cookie-secret"
+            )
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+    monkeypatch.setattr(cli, "BrowserManager", FailedBrowserManager)
+    monkeypatch.setenv("RBA_TARGET_USERNAME", "environment-user-secret")
+    monkeypatch.setenv("RBA_TARGET_PASSWORD", "environment-password-secret")
+    event_path = tmp_path / "execution.jsonl"
+    exit_code = main(
+        [
+            "run",
+            "--url",
+            "https://catalog.example/items?token=query-secret&password=url-secret",
+            "--job-id",
+            "event-job",
+            "--database",
+            str(tmp_path / "event.sqlite3"),
+            "--events-jsonl",
+            str(event_path),
+            "--output-format",
+            "json",
+        ]
+    )
+
+    output = capsys.readouterr()
+    summary = json.loads(output.out)
+    events = [json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()]
+    encoded_events = event_path.read_text(encoding="utf-8")
+    all_output = output.out + output.err + encoded_events
+    assert exit_code == 1
+    assert summary["completed"] is False
+    assert summary["run_id"]
+    assert summary["job_id"] == "event-job"
+    assert summary["unique_records_saved"] == 0
+    assert summary["raw_records_extracted"] == 0
+    assert {event["event"] for event in events} >= {
+        "job_started",
+        "attempt_started",
+        "job_failed",
+    }
+    assert all(event["job_id"] == summary["job_id"] for event in events)
+    assert all(event["run_id"] == summary["run_id"] for event in events)
+    for secret in (
+        "query-secret",
+        "url-secret",
+        "environment-user-secret",
+        "environment-password-secret",
+        "user:pass",
+        "cookie-secret",
+    ):
+        assert secret not in encoded_events
+        assert secret not in all_output
+
+
+def test_event_logging_failure_does_not_replace_original_execution_failure(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailedBrowserManager:
+        async def __aenter__(self) -> FailedBrowserManager:
+            raise RuntimeError("original execution failure")
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+    monkeypatch.setattr(cli, "BrowserManager", FailedBrowserManager)
+    event_path = tmp_path / "events-directory"
+    event_path.mkdir()
+    exit_code = main(
+        [
+            "run",
+            "--url",
+            "https://catalog.example/items",
+            "--job-id",
+            "event-failure-job",
+            "--database",
+            str(tmp_path / "event-failure.sqlite3"),
+            "--events-jsonl",
+            str(event_path),
+            "--output-format",
+            "json",
+        ]
+    )
+
+    output = capsys.readouterr()
+    summary = json.loads(output.out)
+    assert exit_code == 1
+    assert summary["outcome"] == "failed"
+    assert summary["error"] == "original execution failure"
+    assert summary["observability_errors"] == 1
+
+
 def test_invalid_command_input_has_a_distinct_exit_code(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

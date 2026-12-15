@@ -9,6 +9,7 @@ import math
 import os
 import signal
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -37,6 +38,7 @@ from resilient_browser_automation.errors import (
     PermanentTargetError,
     TransientTargetError,
 )
+from resilient_browser_automation.events import ExecutionEventLog, redact_sensitive_text
 from resilient_browser_automation.rate_limiting import limiter_for_target
 from resilient_browser_automation.results import JobOutcome
 from resilient_browser_automation.retry import RetryPolicy
@@ -159,6 +161,11 @@ def _add_execution_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--job-id", help="stable job identity (generated when omitted)")
     parser.add_argument("--target-name", default="catalog", help="short target label")
     parser.add_argument("--database", type=Path, default=Path("automation.sqlite3"))
+    parser.add_argument(
+        "--events-jsonl",
+        type=Path,
+        help="append structured execution events to this JSON Lines file",
+    )
     parser.add_argument("--page-limit", type=_positive_integer)
     parser.add_argument(
         "--resume", action="store_true", help="continue an existing job from its SQLite checkpoint"
@@ -317,9 +324,16 @@ def _options_from_batch_record(
 
 
 async def _execute_batch(
-    args: argparse.Namespace, *, shutdown_requested: asyncio.Event | None = None
+    args: argparse.Namespace,
+    *,
+    shutdown_requested: asyncio.Event | None = None,
+    event_log: ExecutionEventLog | None = None,
+    run_id: str | None = None,
 ) -> int:
     """Run JSON Lines input with fixed workers and a bounded queue."""
+
+    event_log = event_log or ExecutionEventLog(None)
+    run_id = run_id or str(uuid4())
 
     try:
         input_file = args.input.open("r", encoding="utf-8")
@@ -412,6 +426,16 @@ async def _execute_batch(
                         "end_reason": None,
                         "database": str(args.database),
                         "error": entry.error,
+                        "error_code": None,
+                        "browser_restarts": 0,
+                        "run_id": run_id,
+                        "unique_records_saved": 0,
+                        "raw_records_extracted": 0,
+                        "retry_count": 0,
+                        "recovery_count": 0,
+                        "duration_ms": 0,
+                        "completed": False,
+                        "observability_errors": event_log.failures,
                         "selector_fallbacks": [],
                         "input_line": entry.line_number,
                     }
@@ -419,16 +443,21 @@ async def _execute_batch(
                     continue
                 try:
                     exit_code, summary, diagnostic = await _execute(
-                        entry.options, propagate_cancellation=True
+                        entry.options,
+                        propagate_cancellation=True,
+                        event_log=event_log,
+                        run_id=run_id,
                     )
                 except Exception as error:
                     exit_code = _EXECUTION_FAILURE
-                    diagnostic = str(error) or type(error).__name__
+                    diagnostic = redact_sensitive_text(str(error) or type(error).__name__)
                     summary = _summary(
                         entry.options.job,
                         entry.options.database,
                         outcome=JobOutcome.FAILED,
                         error=diagnostic,
+                        run_id=run_id,
+                        observability_errors=event_log.failures,
                     )
                 if exit_code != 0:
                     had_errors = True
@@ -483,6 +512,12 @@ def _summary(
     error_code: ErrorCode | None = None,
     browser_restarts: int = 0,
     selector_fallbacks: tuple[str, ...] = (),
+    run_id: str | None = None,
+    raw_records_extracted: int = 0,
+    retry_count: int = 0,
+    recovery_count: int = 0,
+    duration_ms: int = 0,
+    observability_errors: int = 0,
 ) -> dict[str, Any]:
     return {
         "job_id": job.job_id,
@@ -496,6 +531,14 @@ def _summary(
         "error": error,
         "error_code": error_code.value if error_code is not None else None,
         "browser_restarts": browser_restarts,
+        "run_id": run_id,
+        "unique_records_saved": (None if outcome is JobOutcome.CANCELLED else item_count),
+        "raw_records_extracted": raw_records_extracted,
+        "retry_count": retry_count,
+        "recovery_count": recovery_count,
+        "duration_ms": duration_ms,
+        "completed": outcome is JobOutcome.COMPLETED,
+        "observability_errors": observability_errors,
         "selector_fallbacks": list(selector_fallbacks),
     }
 
@@ -521,8 +564,14 @@ def _is_browser_loss_error(error: PlaywrightError) -> bool:
 
 
 async def _execute(
-    options: _RunOptions, *, propagate_cancellation: bool = False
+    options: _RunOptions,
+    *,
+    propagate_cancellation: bool = False,
+    event_log: ExecutionEventLog | None = None,
+    run_id: str | None = None,
 ) -> tuple[int, dict[str, Any], str | None]:
+    event_log = event_log or ExecutionEventLog(None)
+    run_id = run_id or str(uuid4())
     store = SQLiteStore(options.database)
     claimed = False
     owned = False
@@ -538,7 +587,7 @@ async def _execute(
     except Exception as error:
         if claimed:
             await store.release_active_job(options.job.job_id)
-        diagnostic = str(error) or type(error).__name__
+        diagnostic = redact_sensitive_text(str(error) or type(error).__name__)
         return (
             _EXECUTION_FAILURE,
             _summary(
@@ -546,12 +595,20 @@ async def _execute(
                 options.database,
                 outcome=JobOutcome.FAILED,
                 error=diagnostic,
+                run_id=run_id,
+                observability_errors=event_log.failures,
             ),
             diagnostic,
         )
 
     try:
-        return await _execute_owned(options, store, propagate_cancellation=propagate_cancellation)
+        return await _execute_owned(
+            options,
+            store,
+            propagate_cancellation=propagate_cancellation,
+            event_log=event_log,
+            run_id=run_id,
+        )
     finally:
         try:
             if owned:
@@ -566,7 +623,10 @@ async def _execute_owned(
     store: SQLiteStore,
     *,
     propagate_cancellation: bool = False,
+    event_log: ExecutionEventLog,
+    run_id: str,
 ) -> tuple[int, dict[str, Any], str | None]:
+    job_started_at = time.monotonic()
     job = options.job
     created = False
     new_job_insert_started = False
@@ -576,11 +636,16 @@ async def _execute_owned(
     error_message: str | None = None
     error_code: ErrorCode | None = None
     browser_restarts = 0
+    raw_records_extracted = 0
+    retry_count = 0
+    recovery_count = 0
+    attempt_count = 0
+    attempt_started_at = job_started_at
+    checkpoint_page = 0
     exit_code = _EXECUTION_FAILURE
 
     try:
         await store.initialize()
-        checkpoint_page = 0
         initial_page = 1
         navigation_url = job.target_url
         selector_identity = _selector_identity(options.selectors)
@@ -600,6 +665,7 @@ async def _execute_owned(
             if stored_job.state is JobState.COMPLETED:
                 raise ConfigurationError(f"job {job.job_id!r} is already completed")
             checkpoint_page = stored_job.checkpoint_page
+            recovery_count += 1
             page_limit = options.requested_page_limit or stored_job.page_limit
             if page_limit < checkpoint_page:
                 raise ConfigurationError(
@@ -625,6 +691,7 @@ async def _execute_owned(
                 _validate_job_compatibility(stored_job, job, selector_identity)
                 if stored_job.state is JobState.COMPLETED:
                     item_count = len(await store.get_records(job.job_id))
+                    event_log.emit("job_already_completed", job_id=job.job_id, run_id=run_id)
                     return (
                         0,
                         _summary(
@@ -634,6 +701,9 @@ async def _execute_owned(
                             checkpoint_page=stored_job.checkpoint_page,
                             item_count=item_count,
                             end_reason="already_completed",
+                            run_id=run_id,
+                            duration_ms=max(0, round((time.monotonic() - job_started_at) * 1000)),
+                            observability_errors=event_log.failures,
                         ),
                         None,
                     )
@@ -647,8 +717,26 @@ async def _execute_owned(
             start_page = 1
         created = True
         await store.set_job_state(job.job_id, JobState.RUNNING)
+        event_log.emit("job_started", job_id=job.job_id, run_id=run_id)
+        if options.resume:
+            event_log.emit(
+                "job_resumed",
+                job_id=job.job_id,
+                run_id=run_id,
+                page=checkpoint_page,
+            )
 
         async def collect_browser_job() -> tuple[str, tuple[str, ...]]:
+            nonlocal attempt_count, attempt_started_at
+            attempt_count += 1
+            attempt_started_at = time.monotonic()
+            event_log.emit(
+                "attempt_started",
+                job_id=job.job_id,
+                run_id=run_id,
+                attempt=attempt_count,
+                page=start_page,
+            )
             target_limiter = limiter_for_target(
                 job.target.base_url, options.worker.target_min_interval_seconds
             )
@@ -684,7 +772,26 @@ async def _execute_owned(
                     async def persist_page(
                         page_number: int, records: tuple[CatalogRecord, ...]
                     ) -> None:
+                        nonlocal raw_records_extracted, checkpoint_page
+                        raw_records_extracted += len(records)
+                        event_log.emit(
+                            "page_extracted",
+                            job_id=job.job_id,
+                            run_id=run_id,
+                            attempt=attempt_count,
+                            page=page_number,
+                            count=len(records),
+                        )
                         await store.save_page(job.job_id, page_number, records)
+                        checkpoint_page = page_number
+                        event_log.emit(
+                            "page_committed",
+                            job_id=job.job_id,
+                            run_id=run_id,
+                            attempt=attempt_count,
+                            page=page_number,
+                            count=len(records),
+                        )
 
                     result = await CatalogAdapter(
                         browser_job.page,
@@ -705,12 +812,41 @@ async def _execute_owned(
             raise AssertionError("browser job exited without a collection result")
 
         while True:
+
+            def report_retry(
+                attempt: int,
+                error: TransientTargetError,
+                delay: float,
+                duration_ms: int,
+            ) -> None:
+                nonlocal retry_count
+                retry_count += 1
+                event_log.emit(
+                    "retry_scheduled",
+                    job_id=job.job_id,
+                    run_id=run_id,
+                    attempt=attempt_count,
+                    page=start_page,
+                    failure_category=error.code.value,
+                    duration_ms=duration_ms,
+                    retry_delay_ms=round(delay * 1000),
+                )
+
             try:
                 end_reason, selector_fallbacks = await RetryPolicy(
                     options.worker.retry,
                     job_timeout_seconds=options.worker.job_timeout_seconds,
                     operation_timeout_seconds=options.worker.operation_timeout_seconds,
+                    on_retry=report_retry,
                 ).run(collect_browser_job)
+                event_log.emit(
+                    "attempt_succeeded",
+                    job_id=job.job_id,
+                    run_id=run_id,
+                    attempt=attempt_count,
+                    page=start_page,
+                    duration_ms=max(0, round((time.monotonic() - attempt_started_at) * 1000)),
+                )
                 break
             except (BrowserInfrastructureError, PlaywrightError) as error:
                 if isinstance(error, PlaywrightError):
@@ -725,7 +861,16 @@ async def _execute_owned(
                         f"after {browser_restarts} restart(s): {error}"
                     ) from error
                 browser_restarts += 1
+                recovery_count += 1
                 checkpoint_page = await store.get_checkpoint(job.job_id)
+                event_log.emit(
+                    "browser_recovery_started",
+                    job_id=job.job_id,
+                    run_id=run_id,
+                    attempt=attempt_count,
+                    page=checkpoint_page,
+                    failure_category=ErrorCode.BROWSER_INFRASTRUCTURE.value,
+                )
                 start_page = checkpoint_page + 1
                 initial_page = start_page if options.resume_page_parameter else 1
                 if options.resume_page_parameter:
@@ -762,14 +907,16 @@ async def _execute_owned(
     except Exception as error:
         outcome = JobOutcome.FAILED
         exit_code = _EXECUTION_FAILURE
-        error_message = str(error) or type(error).__name__
+        error_message = redact_sensitive_text(str(error) or type(error).__name__)
         if isinstance(error, AutomationError):
             error_code = error.code
         if created:
             try:
                 await store.set_job_state(job.job_id, JobState.FAILED)
             except Exception as state_error:
-                error_message = f"{error_message}; could not persist failed state: {state_error}"
+                error_message = redact_sensitive_text(
+                    f"{error_message}; could not persist failed state: {state_error}"
+                )
 
     checkpoint_page = 0
     item_count = 0
@@ -778,9 +925,34 @@ async def _execute_owned(
             checkpoint_page = await store.get_checkpoint(job.job_id)
             item_count = len(await store.get_records(job.job_id))
         except Exception as error:
-            error_message = f"{error_message}; could not read committed progress: {error}"
+            error_message = redact_sensitive_text(
+                f"{error_message}; could not read committed progress: {error}"
+            )
             outcome = JobOutcome.FAILED
             exit_code = _EXECUTION_FAILURE
+            if isinstance(error, AutomationError):
+                error_code = error.code
+
+    terminal_event = {
+        JobOutcome.COMPLETED: "job_completed",
+        JobOutcome.INCOMPLETE: "job_incomplete",
+        JobOutcome.CANCELLED: "job_cancelled",
+        JobOutcome.FAILED: "job_failed",
+    }[outcome]
+    event_log.emit(
+        terminal_event,
+        job_id=job.job_id,
+        run_id=run_id,
+        attempt=attempt_count,
+        page=checkpoint_page,
+        failure_category=(
+            error_code.value
+            if error_code is not None
+            else ("unexpected" if outcome is JobOutcome.FAILED else None)
+        ),
+        count=None if outcome is JobOutcome.CANCELLED else item_count,
+        duration_ms=max(0, round((time.monotonic() - job_started_at) * 1000)),
+    )
 
     return (
         exit_code,
@@ -794,6 +966,12 @@ async def _execute_owned(
             error=error_message,
             error_code=error_code,
             browser_restarts=browser_restarts,
+            run_id=run_id,
+            raw_records_extracted=raw_records_extracted,
+            retry_count=retry_count,
+            recovery_count=recovery_count,
+            duration_ms=max(0, round((time.monotonic() - job_started_at) * 1000)),
+            observability_errors=event_log.failures,
             selector_fallbacks=selector_fallbacks,
         ),
         error_message,
@@ -908,11 +1086,17 @@ def _write_output(
 
 
 async def _run_command(
-    args: argparse.Namespace, options: _RunOptions | None
+    args: argparse.Namespace,
+    options: _RunOptions | None,
+    *,
+    event_log: ExecutionEventLog | None = None,
+    run_id: str | None = None,
 ) -> tuple[int, dict[str, Any] | None, str | None]:
     """Run a CLI command with signal-aware intake stop and bounded grace."""
 
     loop = asyncio.get_running_loop()
+    event_log = event_log or ExecutionEventLog(None)
+    run_id = run_id or str(uuid4())
     shutdown_requested = asyncio.Event()
     force_shutdown = asyncio.Event()
     signal_count = 0
@@ -939,12 +1123,17 @@ async def _run_command(
 
     if args.command == "run-batch":
         work: asyncio.Task[Any] = asyncio.create_task(
-            _execute_batch(args, shutdown_requested=shutdown_requested)
+            _execute_batch(
+                args,
+                shutdown_requested=shutdown_requested,
+                event_log=event_log,
+                run_id=run_id,
+            )
         )
     else:
         if options is None:
             raise AssertionError("single-job command requires parsed run options")
-        work = asyncio.create_task(_execute(options))
+        work = asyncio.create_task(_execute(options, event_log=event_log, run_id=run_id))
 
     try:
         result = await _wait_for_shutdown(
@@ -971,11 +1160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
-        if args.command == "run-batch":
-            exit_code, _, diagnostic = asyncio.run(_run_command(args, None))
-            _write_batch_diagnostic(diagnostic)
-            return exit_code
-        options = _options_from_args(args)
+        options = None if args.command == "run-batch" else _options_from_args(args)
     except _InvalidInputError as error:
         print(f"error: {error}", file=sys.stderr)
         return _INVALID_INPUT
@@ -983,16 +1168,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return _INVALID_INPUT
 
+    event_log = ExecutionEventLog(args.events_jsonl)
+    run_id = str(uuid4())
+    if args.command == "run-batch":
+        try:
+            exit_code, _, diagnostic = asyncio.run(
+                _run_command(args, None, event_log=event_log, run_id=run_id)
+            )
+        finally:
+            event_log.close()
+        _write_batch_diagnostic(diagnostic)
+        return exit_code
+
+    if options is None:
+        raise AssertionError("single-job command requires parsed run options")
     try:
-        exit_code, summary, diagnostic = asyncio.run(_run_command(args, options))
-    except KeyboardInterrupt:
-        summary = _summary(options.job, options.database, outcome=JobOutcome.CANCELLED)
-        diagnostic = "job cancelled"
-        exit_code = _CANCELLED
-    except (ConfigurationError, ValueError) as error:
-        print(f"error: {error}", file=sys.stderr)
-        return _INVALID_INPUT
+        try:
+            exit_code, summary, diagnostic = asyncio.run(
+                _run_command(args, options, event_log=event_log, run_id=run_id)
+            )
+        except KeyboardInterrupt:
+            summary = _summary(
+                options.job,
+                options.database,
+                outcome=JobOutcome.CANCELLED,
+                run_id=run_id,
+            )
+            diagnostic = "job cancelled"
+            exit_code = _CANCELLED
+        except (ConfigurationError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return _INVALID_INPUT
+    finally:
+        event_log.close()
     if summary is None:
         return exit_code
+    summary["observability_errors"] = event_log.failures
     _write_output(options.output_format, summary, diagnostic)
     return exit_code
