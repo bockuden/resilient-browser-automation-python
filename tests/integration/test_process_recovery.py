@@ -42,6 +42,7 @@ def _kill_process_tree(process: subprocess.Popen[str]) -> None:
 
 def test_forced_worker_termination_recovers_exact_dataset(test_run: RunContext) -> None:
     database = test_run.storage_dir / "forced-termination.sqlite3"
+    event_path = test_run.storage_dir / "forced-termination-events.jsonl"
     job_id = "forced-termination"
     target_url = test_run.scenario_url("success", total_pages=4)
     first_arguments = [
@@ -54,6 +55,8 @@ def test_forced_worker_termination_recovers_exact_dataset(test_run: RunContext) 
         str(database),
         "--page-limit",
         "4",
+        "--events-jsonl",
+        str(event_path),
         "--output-format",
         "json",
     ]
@@ -126,6 +129,12 @@ def test_forced_worker_termination_recovers_exact_dataset(test_run: RunContext) 
     assert summary["outcome"] == "completed", details
     assert summary["checkpoint_page"] == 4, details
     assert summary["item_count"] == 20, details
+    assert summary["completed"] is True
+
+    events = [json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()]
+    assert {event["job_id"] for event in events} == {job_id}
+    assert len({event["run_id"] for event in events}) == 2
+    assert any(event["event"] == "job_resumed" for event in events)
 
     async def assert_final_dataset() -> None:
         store = SQLiteStore(database)
