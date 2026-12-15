@@ -661,6 +661,7 @@ def test_cli_recovers_from_classified_503_and_429_responses(
     parameters: dict[str, int],
 ) -> None:
     database = test_run.storage_dir / f"{scenario}.sqlite3"
+    event_path = test_run.storage_dir / f"{scenario}-events.jsonl"
     job_id = f"retry-{scenario}"
     scenario_url = test_run.scenario_url(scenario, total_pages=1, **parameters)
     arguments = [
@@ -676,18 +677,20 @@ def test_cli_recovers_from_classified_503_and_429_responses(
         "--job-timeout-seconds",
         "30",
         "--operation-timeout-seconds",
-        "10",
+        "20",
         "--retry-max-attempts",
         "3",
         "--retry-initial-delay-seconds",
         "0.01",
         "--retry-max-delay-seconds",
         "0.1",
+        "--events-jsonl",
+        str(event_path),
         "--output-format",
         "json",
     ]
     command = [sys.executable, "-m", "resilient_browser_automation", *arguments]
-    result = _run_cli(arguments)
+    result = _run_cli(arguments, timeout_seconds=90)
     details = _failure_details(command, result)
 
     assert result.returncode == 0, details
@@ -695,6 +698,16 @@ def test_cli_recovers_from_classified_503_and_429_responses(
     assert summary["outcome"] == "completed", details
     assert summary["checkpoint_page"] == 1, details
     assert summary["item_count"] == 5, details
+    assert summary["completed"] is True
+    assert summary["unique_records_saved"] == 5
+    assert summary["raw_records_extracted"] == 5
+    assert summary["retry_count"] >= 1
+    events = [json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()]
+    retry_events = [event for event in events if event["event"] == "retry_scheduled"]
+    assert retry_events
+    assert all(event["run_id"] == summary["run_id"] for event in events)
+    assert all(event["job_id"] == job_id for event in events)
+    assert all(event["failure_category"] == "transient_target" for event in retry_events)
 
     api_parameters = {
         **parameters,

@@ -95,9 +95,13 @@ def test_sigint_waits_for_grace_then_returns_cancelled_outcome(
     options = cli._options_from_args(args)
 
     async def fake_execute(
-        run_options: cli._RunOptions, *, propagate_cancellation: bool = False
+        run_options: cli._RunOptions,
+        *,
+        propagate_cancellation: bool = False,
+        event_log: Any = None,
+        run_id: str | None = None,
     ) -> tuple[int, dict[str, Any], str]:
-        del propagate_cancellation
+        del propagate_cancellation, event_log, run_id
         try:
             await asyncio.Future[None]()
         except asyncio.CancelledError:

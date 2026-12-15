@@ -72,9 +72,13 @@ def test_batch_limits_active_jobs_and_reads_input_incrementally(
     release = asyncio.Event()
 
     async def fake_execute(
-        options: cli._RunOptions, *, propagate_cancellation: bool = False
+        options: cli._RunOptions,
+        *,
+        propagate_cancellation: bool = False,
+        event_log: Any = None,
+        run_id: str | None = None,
     ) -> tuple[int, dict[str, Any], None]:
-        del propagate_cancellation
+        del propagate_cancellation, event_log, run_id
         nonlocal active, max_active
         active += 1
         max_active = max(max_active, active)
@@ -135,8 +139,10 @@ def test_invalid_record_and_job_failure_do_not_cancel_unrelated_jobs(
         options: cli._RunOptions,
         *,
         propagate_cancellation: bool = False,
+        event_log: Any = None,
+        run_id: str | None = None,
     ) -> tuple[int, dict[str, Any], str | None]:
-        del propagate_cancellation
+        del propagate_cancellation, event_log, run_id
         await asyncio.sleep(0.01)
         job_id = options.job.job_id
         finished.append(job_id)
@@ -191,9 +197,13 @@ def test_batch_shutdown_stops_intake_and_cancels_jobs_waiting_on_queue(
     calls = 0
 
     async def fake_execute(
-        options: cli._RunOptions, *, propagate_cancellation: bool = False
+        options: cli._RunOptions,
+        *,
+        propagate_cancellation: bool = False,
+        event_log: Any = None,
+        run_id: str | None = None,
     ) -> tuple[int, dict[str, Any], str | None]:
-        del options
+        del options, event_log, run_id
         assert propagate_cancellation
         nonlocal calls
         calls += 1

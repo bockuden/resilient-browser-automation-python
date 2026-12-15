@@ -338,6 +338,27 @@ stderr. Exit status is `0` for complete success, `2` when the page limit leaves
 the job incomplete, `1` for execution failure, `64` for invalid input, and
 `130` for cancellation.
 
+### Execution events and summaries
+
+Pass `--events-jsonl path/to/events.jsonl` to append structured JSON Lines
+events without mixing them into stdout or stderr. Events carry a schema version,
+timestamp, stable `job_id`, invocation `run_id`, elapsed time, attempt, page,
+failure category, and event-specific counts or durations. The job ID links
+events across separate resume invocations; the run ID identifies one process
+invocation. Event types include `job_started`, `job_resumed`, `attempt_started`,
+`retry_scheduled`, `page_extracted`, `page_committed`,
+`browser_recovery_started`, and terminal job outcomes.
+
+The JSON summary includes `completed`, `unique_records_saved`,
+`raw_records_extracted`, `retry_count`, `recovery_count`, `duration_ms`, and
+`observability_errors`. Raw extracted records count records read across retries
+and recovery attempts; unique saved records count persisted item keys. A
+cancelled run reports `unique_records_saved` as `null` when it cannot read the
+database within its shutdown bound. Event records use an allowlist of fields
+and omit target URLs, query strings, credentials, cookies, and exception text.
+If opening or writing the event file fails, execution continues and the summary
+reports the observability failure count without replacing the job outcome.
+
 ### Graceful shutdown and cancellation
 
 Use `--shutdown-grace-seconds` to set how long the worker may finish active

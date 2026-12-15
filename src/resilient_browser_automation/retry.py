@@ -35,6 +35,7 @@ class RetryPolicy:
         wall_time: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         random_value: Callable[[], float] = random.random,
+        on_retry: Callable[[int, TransientTargetError, float, int], None] | None = None,
     ) -> None:
         if not math.isfinite(job_timeout_seconds) or job_timeout_seconds <= 0:
             raise ValueError("job_timeout_seconds must be positive and finite")
@@ -49,12 +50,14 @@ class RetryPolicy:
         self._wall_time = wall_time
         self._sleep = sleep
         self._random_value = random_value
+        self._on_retry = on_retry
 
     async def run(self, operation: Callable[[], Awaitable[T]]) -> T:
         """Execute an awaitable with classified retries and a total deadline."""
 
         deadline = self._monotonic() + self._job_timeout_seconds
         for attempt in range(1, self._settings.max_attempts + 1):
+            attempt_started = self._monotonic()
             remaining = deadline - self._monotonic()
             if remaining <= 0:
                 raise JobDeadlineExceeded("job deadline exceeded")
@@ -85,6 +88,16 @@ class RetryPolicy:
                 raise JobDeadlineExceeded(
                     "retry delay exceeds the remaining job deadline"
                 ) from retry_error
+            if self._on_retry is not None:
+                try:
+                    self._on_retry(
+                        attempt,
+                        retry_error,
+                        delay,
+                        max(0, round((self._monotonic() - attempt_started) * 1000)),
+                    )
+                except Exception:
+                    pass
             timeout_scope = asyncio.timeout(remaining)
             try:
                 async with timeout_scope:
