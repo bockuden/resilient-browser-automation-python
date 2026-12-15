@@ -72,6 +72,37 @@ def test_retry_policy_uses_injected_clock_sleep_and_randomness() -> None:
     assert waits == [0.5, 1.0]
 
 
+def test_retry_policy_reports_retry_timing_without_making_observer_decisive() -> None:
+    attempts = 0
+    retry_events: list[tuple[int, str, float, int]] = []
+
+    async def operation() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TransientTargetError("temporary")
+        return "done"
+
+    def observe_retry(
+        attempt: int, error: TransientTargetError, delay: float, duration_ms: int
+    ) -> None:
+        retry_events.append((attempt, error.code.value, delay, duration_ms))
+        raise OSError("event sink unavailable")
+
+    policy = RetryPolicy(
+        RetrySettings(max_attempts=2, initial_delay_seconds=0.01),
+        job_timeout_seconds=1,
+        random_value=lambda: 1,
+        on_retry=observe_retry,
+    )
+
+    assert asyncio.run(policy.run(operation)) == "done"
+    assert attempts == 2
+    assert len(retry_events) == 1
+    assert retry_events[0][:3] == (1, "transient_target", 0.01)
+    assert retry_events[0][3] >= 0
+
+
 @pytest.mark.parametrize(
     ("header", "expected_wait"),
     [
