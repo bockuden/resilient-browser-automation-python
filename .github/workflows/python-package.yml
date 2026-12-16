@@ -17,8 +17,6 @@ jobs:
   integration:
     name: Test Stand integration
     runs-on: ubuntu-latest
-    env:
-      RBA_FAILURE_ARTIFACTS_DIR: ${{ runner.temp }}/controlled-test-stand-failure-artifacts
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -41,6 +39,8 @@ jobs:
         run: uv run --locked python -m playwright install --with-deps chromium
 
       - name: Run Test Stand integration tests
+        env:
+          RBA_FAILURE_ARTIFACTS_DIR: ${{ runner.temp }}/controlled-test-stand-failure-artifacts
         run: uv run --locked pytest tests/integration -m integration
 
       - name: Upload controlled Test Stand failure artifacts
