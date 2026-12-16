@@ -30,6 +30,7 @@ auth.json
 
 # Runtime state and browser evidence
 artifacts/
+failure-artifacts/
 test-results/
 playwright-report/
 *.db
