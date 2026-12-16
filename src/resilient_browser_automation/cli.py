@@ -11,6 +11,7 @@ import signal
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Never, TypeVar, cast
@@ -39,6 +40,7 @@ from resilient_browser_automation.errors import (
     TransientTargetError,
 )
 from resilient_browser_automation.events import ExecutionEventLog, redact_sensitive_text
+from resilient_browser_automation.failure_artifacts import FailureArtifactCapture
 from resilient_browser_automation.rate_limiting import limiter_for_target
 from resilient_browser_automation.results import JobOutcome
 from resilient_browser_automation.retry import RetryPolicy
@@ -76,6 +78,11 @@ class _RunOptions:
     resume_drop_query_parameters: tuple[str, ...]
     resume_allow_query_changes: tuple[str, ...]
     browser_restart_max_attempts: int = 2
+    failure_artifacts_enabled: bool = True
+    failure_artifacts_dir: Path | None = None
+    failure_artifact_timeout_seconds: float = 3.0
+    failure_artifact_max_bytes: int = 5 * 1024 * 1024
+    failure_artifact_retention: int = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +217,21 @@ def _add_execution_options(parser: argparse.ArgumentParser) -> None:
         default=2,
         help="maximum browser infrastructure restarts per job (default: 2)",
     )
+    parser.add_argument(
+        "--failure-artifacts-dir",
+        type=Path,
+        help="directory for terminal failure bundles (default: database sibling)",
+    )
+    parser.add_argument(
+        "--no-failure-artifacts",
+        action="store_true",
+        help="disable terminal failure artifact capture",
+    )
+    parser.add_argument("--failure-artifact-timeout-seconds", type=_positive_float, default=3.0)
+    parser.add_argument(
+        "--failure-artifact-max-bytes", type=_positive_integer, default=5 * 1024 * 1024
+    )
+    parser.add_argument("--failure-artifact-retention", type=_positive_integer, default=20)
     parser.add_argument("--login-max-attempts", type=_positive_integer, default=2)
     parser.add_argument("--output-format", choices=("human", "json"), default="human")
     parser.add_argument("--catalog-testid", default="catalog")
@@ -285,6 +307,16 @@ def _options_from_args(args: argparse.Namespace) -> _RunOptions:
         tuple(args.resume_drop_query_parameter),
         tuple(args.resume_allow_query_change),
         args.browser_restart_max_attempts,
+        not args.no_failure_artifacts,
+        args.failure_artifacts_dir
+        or (
+            Path(os.environ["RBA_FAILURE_ARTIFACTS_DIR"])
+            if os.environ.get("RBA_FAILURE_ARTIFACTS_DIR")
+            else None
+        ),
+        args.failure_artifact_timeout_seconds,
+        args.failure_artifact_max_bytes,
+        args.failure_artifact_retention,
     )
 
 
@@ -518,6 +550,8 @@ def _summary(
     recovery_count: int = 0,
     duration_ms: int = 0,
     observability_errors: int = 0,
+    failure_artifact_manifest: str | None = None,
+    artifact_warning: str | None = None,
 ) -> dict[str, Any]:
     return {
         "job_id": job.job_id,
@@ -540,6 +574,8 @@ def _summary(
         "completed": outcome is JobOutcome.COMPLETED,
         "observability_errors": observability_errors,
         "selector_fallbacks": list(selector_fallbacks),
+        "failure_artifact_manifest": failure_artifact_manifest,
+        "artifact_warning": artifact_warning,
     }
 
 
@@ -642,6 +678,10 @@ async def _execute_owned(
     attempt_count = 0
     attempt_started_at = job_started_at
     checkpoint_page = 0
+    active_capture: FailureArtifactCapture | None = None
+    artifact_manifest: str | None = None
+    artifact_warning: str | None = None
+    terminal_error: BaseException | None = None
     exit_code = _EXECUTION_FAILURE
 
     try:
@@ -727,7 +767,7 @@ async def _execute_owned(
             )
 
         async def collect_browser_job() -> tuple[str, tuple[str, ...]]:
-            nonlocal attempt_count, attempt_started_at
+            nonlocal attempt_count, attempt_started_at, active_capture
             attempt_count += 1
             attempt_started_at = time.monotonic()
             event_log.emit(
@@ -740,76 +780,120 @@ async def _execute_owned(
             target_limiter = limiter_for_target(
                 job.target.base_url, options.worker.target_min_interval_seconds
             )
-            async with BrowserManager() as browser:
+            capture: FailureArtifactCapture | None = None
+            page_ref = None
+            context_ref = None
+            if options.failure_artifacts_enabled:
+                if active_capture is not None:
+                    await active_capture.discard()
+                capture_root = options.failure_artifacts_dir or (
+                    options.database.parent / "failure-artifacts"
+                )
+                capture = FailureArtifactCapture(
+                    root=capture_root,
+                    job_id=job.job_id,
+                    run_id=run_id,
+                    attempt=attempt_count,
+                    target_name=job.target.name,
+                    timeout_seconds=options.failure_artifact_timeout_seconds,
+                    max_file_bytes=options.failure_artifact_max_bytes,
+                    retention_count=options.failure_artifact_retention,
+                )
+                active_capture = capture
+
+            @asynccontextmanager
+            async def browser_job_with_capture(browser: BrowserManager) -> Any:
                 async with browser.open_job() as browser_job:
-                    await target_limiter.wait_turn()
-                    response = await browser_job.page.goto(navigation_url)
-                    authenticator = BrowserAuthenticator(
-                        job.target.username,
-                        job.target.password,
-                        max_attempts=options.max_login_attempts,
-                        timeout_ms=int(options.worker.operation_timeout_seconds * 1000),
-                    )
-                    if response is None:
-                        raise TransientTargetError("catalog navigation returned no response")
-                    if response.status == 429 or 500 <= response.status <= 599:
-                        retry_after = await response.header_value("Retry-After")
-                        if response.status == 429:
-                            target_limiter.extend_cooldown(
+                    nonlocal page_ref, context_ref
+                    page_ref = getattr(browser_job, "page", None)
+                    context_ref = getattr(browser_job, "context", None)
+                    if capture is not None and context_ref is not None:
+                        await capture.start_trace(context_ref)
+                    try:
+                        yield browser_job
+                    except BaseException:
+                        if capture is not None:
+                            await capture.capture_attempt(page_ref, context_ref)
+                        raise
+                    else:
+                        if capture is not None:
+                            await capture.stop_trace()
+
+            try:
+                async with BrowserManager() as browser:
+                    async with browser_job_with_capture(browser) as browser_job:
+                        await target_limiter.wait_turn()
+                        response = await browser_job.page.goto(navigation_url)
+                        authenticator = BrowserAuthenticator(
+                            job.target.username,
+                            job.target.password,
+                            max_attempts=options.max_login_attempts,
+                            timeout_ms=int(options.worker.operation_timeout_seconds * 1000),
+                        )
+                        if response is None:
+                            raise TransientTargetError("catalog navigation returned no response")
+                        if response.status == 429 or 500 <= response.status <= 599:
+                            retry_after = await response.header_value("Retry-After")
+                            if response.status == 429:
+                                target_limiter.extend_cooldown(
+                                    retry_after,
+                                    fallback_seconds=options.worker.retry.initial_delay_seconds,
+                                )
+                            raise TransientTargetError(
+                                f"catalog navigation failed: HTTP {response.status}",
+                                retry_after=retry_after,
+                            )
+                        if response.status >= 400:
+                            raise PermanentTargetError(
+                                f"catalog navigation failed: HTTP {response.status}"
+                            )
+                        await authenticator.authenticate_if_required(browser_job.page)
+
+                        async def persist_page(
+                            page_number: int, records: tuple[CatalogRecord, ...]
+                        ) -> None:
+                            nonlocal raw_records_extracted, checkpoint_page
+                            raw_records_extracted += len(records)
+                            event_log.emit(
+                                "page_extracted",
+                                job_id=job.job_id,
+                                run_id=run_id,
+                                attempt=attempt_count,
+                                page=page_number,
+                                count=len(records),
+                            )
+                            await store.save_page(job.job_id, page_number, records)
+                            checkpoint_page = page_number
+                            event_log.emit(
+                                "page_committed",
+                                job_id=job.job_id,
+                                run_id=run_id,
+                                attempt=attempt_count,
+                                page=page_number,
+                                count=len(records),
+                            )
+
+                        result = await CatalogAdapter(
+                            browser_job.page,
+                            selectors=options.selectors,
+                            on_authentication_required=authenticator.authenticate_if_required,
+                            before_operation=target_limiter.wait_turn,
+                            on_rate_limited=lambda retry_after: target_limiter.extend_cooldown(
                                 retry_after,
                                 fallback_seconds=options.worker.retry.initial_delay_seconds,
-                            )
-                        raise TransientTargetError(
-                            f"catalog navigation failed: HTTP {response.status}",
-                            retry_after=retry_after,
+                            ),
+                        ).extract(
+                            page_limit=page_limit,
+                            start_page=start_page,
+                            initial_page=initial_page,
+                            on_page=persist_page,
                         )
-                    if response.status >= 400:
-                        raise PermanentTargetError(
-                            f"catalog navigation failed: HTTP {response.status}"
-                        )
-                    await authenticator.authenticate_if_required(browser_job.page)
-
-                    async def persist_page(
-                        page_number: int, records: tuple[CatalogRecord, ...]
-                    ) -> None:
-                        nonlocal raw_records_extracted, checkpoint_page
-                        raw_records_extracted += len(records)
-                        event_log.emit(
-                            "page_extracted",
-                            job_id=job.job_id,
-                            run_id=run_id,
-                            attempt=attempt_count,
-                            page=page_number,
-                            count=len(records),
-                        )
-                        await store.save_page(job.job_id, page_number, records)
-                        checkpoint_page = page_number
-                        event_log.emit(
-                            "page_committed",
-                            job_id=job.job_id,
-                            run_id=run_id,
-                            attempt=attempt_count,
-                            page=page_number,
-                            count=len(records),
-                        )
-
-                    result = await CatalogAdapter(
-                        browser_job.page,
-                        selectors=options.selectors,
-                        on_authentication_required=authenticator.authenticate_if_required,
-                        before_operation=target_limiter.wait_turn,
-                        on_rate_limited=lambda retry_after: target_limiter.extend_cooldown(
-                            retry_after,
-                            fallback_seconds=options.worker.retry.initial_delay_seconds,
-                        ),
-                    ).extract(
-                        page_limit=page_limit,
-                        start_page=start_page,
-                        initial_page=initial_page,
-                        on_page=persist_page,
-                    )
-                    return result.end_reason.value, result.fallbacks_used
-            raise AssertionError("browser job exited without a collection result")
+                        return result.end_reason.value, result.fallbacks_used
+                raise AssertionError("browser job exited without a collection result")
+            except BaseException:
+                if capture is not None and not capture.captured:
+                    await capture.capture_attempt(page_ref, context_ref)
+                raise
 
         while True:
 
@@ -895,6 +979,8 @@ async def _execute_owned(
         outcome = JobOutcome.CANCELLED
         exit_code = _CANCELLED
         error_message = "job cancelled"
+        if active_capture is not None:
+            await active_capture.discard()
         if new_job_insert_started and not created:
             try:
                 created = await store.get_job(job.job_id) is not None
@@ -905,6 +991,7 @@ async def _execute_owned(
         if propagate_cancellation:
             raise
     except Exception as error:
+        terminal_error = error
         outcome = JobOutcome.FAILED
         exit_code = _EXECUTION_FAILURE
         error_message = redact_sensitive_text(str(error) or type(error).__name__)
@@ -932,6 +1019,35 @@ async def _execute_owned(
             exit_code = _EXECUTION_FAILURE
             if isinstance(error, AutomationError):
                 error_code = error.code
+
+    if outcome is JobOutcome.FAILED and options.failure_artifacts_enabled:
+        if terminal_error is None:
+            terminal_error = RuntimeError(error_message or "job failed")
+        if active_capture is None:
+            capture_root = options.failure_artifacts_dir or (
+                options.database.parent / "failure-artifacts"
+            )
+            active_capture = FailureArtifactCapture(
+                root=capture_root,
+                job_id=job.job_id,
+                run_id=run_id,
+                attempt=max(1, attempt_count),
+                target_name=job.target.name,
+                timeout_seconds=options.failure_artifact_timeout_seconds,
+                max_file_bytes=options.failure_artifact_max_bytes,
+                retention_count=options.failure_artifact_retention,
+            )
+        try:
+            artifact_manifest = await active_capture.publish(
+                error=terminal_error,
+                checkpoint_page=checkpoint_page,
+            )
+            artifact_warning = active_capture.warning
+        except Exception as capture_error:
+            artifact_warning = (
+                "failure artifact capture failed "
+                f"({type(capture_error).__name__}); original error was preserved"
+            )
 
     terminal_event = {
         JobOutcome.COMPLETED: "job_completed",
@@ -973,6 +1089,8 @@ async def _execute_owned(
             duration_ms=max(0, round((time.monotonic() - job_started_at) * 1000)),
             observability_errors=event_log.failures,
             selector_fallbacks=selector_fallbacks,
+            failure_artifact_manifest=artifact_manifest,
+            artifact_warning=artifact_warning,
         ),
         error_message,
     )

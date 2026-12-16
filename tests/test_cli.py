@@ -161,6 +161,12 @@ def test_cli_event_log_correlates_a_run_without_query_or_credential_values(
     assert summary["job_id"] == "event-job"
     assert summary["unique_records_saved"] == 0
     assert summary["raw_records_extracted"] == 0
+    assert summary["failure_artifact_manifest"]
+    manifest_path = Path(summary["failure_artifact_manifest"])
+    manifest = json.loads(
+        (tmp_path / "failure-artifacts" / manifest_path).read_text(encoding="utf-8")
+    )
+    assert manifest["error"] == summary["error"]
     assert {event["event"] for event in events} >= {
         "job_started",
         "attempt_started",
@@ -178,6 +184,41 @@ def test_cli_event_log_correlates_a_run_without_query_or_credential_values(
     ):
         assert secret not in encoded_events
         assert secret not in all_output
+
+
+def test_cli_can_disable_failure_artifacts(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailedBrowserManager:
+        async def __aenter__(self) -> FailedBrowserManager:
+            raise RuntimeError("controlled failure")
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+    monkeypatch.setattr(cli, "BrowserManager", FailedBrowserManager)
+    database = tmp_path / "without-artifacts.sqlite3"
+    exit_code = main(
+        [
+            "run",
+            "--url",
+            "https://catalog.example/items",
+            "--job-id",
+            "opt-out-job",
+            "--database",
+            str(database),
+            "--no-failure-artifacts",
+            "--output-format",
+            "json",
+        ]
+    )
+
+    summary = json.loads(capsys.readouterr().out)
+    assert exit_code == 1
+    assert summary["failure_artifact_manifest"] is None
+    assert not (tmp_path / "failure-artifacts").exists()
 
 
 def test_event_logging_failure_does_not_replace_original_execution_failure(

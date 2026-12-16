@@ -196,6 +196,66 @@ def test_cli_recovers_from_controlled_context_loss_without_duplicate_records(
     asyncio.run(assert_exact_dataset())
 
 
+def test_cli_publishes_partial_artifacts_after_terminal_context_loss(
+    test_run: RunContext, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = test_run.storage_dir / "context-loss-artifacts.sqlite3"
+    artifact_root = test_run.storage_dir / "controlled-artifacts"
+    job_id = "context-loss-artifacts"
+    target_url = test_run.scenario_url("success", total_pages=3)
+    jobs: list[BrowserJob] = []
+    original_open_job = BrowserManager.open_job
+    original_save_page = SQLiteStore.save_page
+
+    def track_job(manager: BrowserManager) -> BrowserJob:
+        job = original_open_job(manager)
+        jobs.append(job)
+        return job
+
+    async def terminate_context_after_commit(
+        store: SQLiteStore,
+        current_job_id: str,
+        page_number: int,
+        records: tuple[CatalogRecord, ...],
+    ) -> None:
+        await original_save_page(store, current_job_id, page_number, records)
+        if current_job_id == job_id and page_number == 1:
+            await jobs[-1].context.close()
+
+    monkeypatch.setattr(BrowserManager, "open_job", track_job)
+    monkeypatch.setattr(SQLiteStore, "save_page", terminate_context_after_commit)
+
+    exit_code = cli.main(
+        [
+            "run",
+            "--url",
+            target_url,
+            "--job-id",
+            job_id,
+            "--database",
+            str(database),
+            "--browser-restart-max-attempts",
+            "0",
+            "--failure-artifacts-dir",
+            str(artifact_root),
+            "--output-format",
+            "json",
+        ]
+    )
+    output = capsys.readouterr()
+    summary = json.loads(output.out)
+    assert exit_code == 1, output.err
+    assert summary["outcome"] == "failed"
+    assert summary["error_code"] == "browser_infrastructure"
+    assert "restart budget exhausted" in summary["error"]
+    manifest_path = artifact_root / summary["failure_artifact_manifest"]
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["error"] == summary["error"]
+    assert manifest["checkpoint_page"] == 1
+    assert manifest["partial_artifacts"]
+    assert any(details["status"] == "unavailable" for details in manifest["artifacts"].values())
+
+
 def test_batch_browser_loss_restarts_only_the_affected_job(
     test_run: RunContext, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
