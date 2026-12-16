@@ -39,7 +39,18 @@ jobs:
         run: uv run --locked python -m playwright install --with-deps chromium
 
       - name: Run Test Stand integration tests
+        env:
+          RBA_FAILURE_ARTIFACTS_DIR: ${{ runner.temp }}/controlled-test-stand-failure-artifacts
         run: uv run --locked pytest tests/integration -m integration
+
+      - name: Upload controlled Test Stand failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-stand-failure-artifacts
+          path: ${{ runner.temp }}/controlled-test-stand-failure-artifacts/
+          if-no-files-found: ignore
+          retention-days: 3
 
   quality:
     name: Python ${{ matrix.python-version }}

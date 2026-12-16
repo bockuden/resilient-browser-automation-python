@@ -359,6 +359,32 @@ and omit target URLs, query strings, credentials, cookies, and exception text.
 If opening or writing the event file fails, execution continues and the summary
 reports the observability failure count without replacing the job outcome.
 
+### Failure artifacts and privacy
+
+Terminal `FAILED` runs capture a bounded screenshot, HTML snapshot, and
+Playwright trace when the browser still makes them available. The JSON summary
+contains `failure_artifact_manifest`, a path relative to the artifact directory;
+if capture or manifest writing fails, `artifact_warning` explains that the
+original job failure was preserved. Provisional data from retries and
+successful jobs is removed.
+
+By default bundles are written beside the SQLite database under
+`failure-artifacts/`. Set `--failure-artifacts-dir` or
+`RBA_FAILURE_ARTIFACTS_DIR` to select another root. Use
+`--no-failure-artifacts` to opt out. `--failure-artifact-timeout-seconds`
+(default 3), `--failure-artifact-max-bytes` (default 5 MiB per file), and
+`--failure-artifact-retention` (default 20 bundles) bound capture and storage.
+HTML is truncated at the configured per-file limit; oversized screenshots and
+traces are omitted. Older bundles are pruned after a new manifest is written.
+
+The manifest excludes target URLs and marks application-controlled metadata as
+redacted. Raw screenshots, HTML, and traces are not fully sanitized: they can
+contain page content, personal data, session state, or other sensitive values.
+Review them before sharing and protect the artifact directory accordingly.
+The GitHub Actions workflow uploads artifacts only from the pinned Test Stand
+integration job, uses its controlled demo data, and retains uploads for three
+days; ordinary quality jobs do not upload browser artifacts.
+
 ### Graceful shutdown and cancellation
 
 Use `--shutdown-grace-seconds` to set how long the worker may finish active
@@ -374,8 +400,9 @@ POSIX, Ctrl+C (`SIGINT`) and `SIGTERM` do so. After the grace period, owned
 browser context, browser, and driver cleanup are each bounded to five seconds;
 SQLite calls finish or roll back their atomic transaction before cancellation
 is propagated, with a five-second busy timeout. The documented upper bound is
-the configured grace period plus 25 seconds for finalization, excluding OS
-scheduling delays.
+the configured grace period plus 25 seconds for finalization and, when failure
+artifacts are enabled, up to the configured artifact capture timeout. OS
+scheduling delays are excluded.
 
 Page records and their checkpoint commit in one SQLite transaction. If
 cancellation arrives during a commit, the worker waits for that transaction to
