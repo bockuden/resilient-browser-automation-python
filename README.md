@@ -359,6 +359,45 @@ and omit target URLs, query strings, credentials, cookies, and exception text.
 If opening or writing the event file fails, execution continues and the summary
 reports the observability failure count without replacing the job outcome.
 
+### Automation Gauntlet evidence
+
+For a Test Stand Gauntlet scenario, pass `--gauntlet-level` and
+`--gauntlet-evidence` to write the published schema v1 document:
+
+```powershell
+uv run --locked resilient-browser-automation run `
+  --url "http://127.0.0.1:8080/catalog?scenario=success&run_id=demo&total_pages=3" `
+  --job-id "gauntlet-demo" `
+  --database "data/gauntlet.sqlite3" `
+  --page-limit 3 `
+  --gauntlet-level 1 `
+  --gauntlet-evidence "evidence/level-1.json" `
+  --output-format json
+```
+
+The recorder listens to browser requests and responses for `/api/catalog`,
+measures retry waits, reads raw item IDs from the rendered DOM before
+deduplication, and observes successful logins, session expiry, selector
+fallbacks, and committed/resumed progress. It writes the exact fields accepted
+by the Test Stand validator and adds no environment fields to that strict
+schema. Reusing the evidence path with the same level and Test Stand `run_id`
+merges observations across resume invocations. The summary reports the evidence
+path or `gauntlet_evidence_warning` if evidence could not be written; evidence
+errors do not change the worker outcome.
+
+Install the pinned validator through the development dependency group, then
+validate a generated file with:
+
+```powershell
+uv run --locked automation-gauntlet validate "evidence/level-1.json"
+```
+
+Evidence is generated from the live browser run and is not a fixture or a
+reconstruction from the validator's expected values. The Test Stand validator
+derives objective results from those observations and rejects altered status
+sequences and item datasets. See the [published evidence format and level
+criteria](https://github.com/bockuden/resilient-automation-test-stand/blob/main/CHALLENGE.md#evidence-format).
+
 ### Failure artifacts and privacy
 
 Terminal `FAILED` runs capture a bounded screenshot, HTML snapshot, and

@@ -33,6 +33,7 @@ resilient-browser-automation = "resilient_browser_automation.cli:main"
 dev = [
     "mypy>=1.13,<2",
     "pytest>=8.3,<10",
+    "resilient-automation-test-stand==1.2.0",
     "ruff>=0.12,<1",
 ]
 

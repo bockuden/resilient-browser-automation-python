@@ -88,6 +88,8 @@ class CatalogAdapter:
         on_authentication_required: Callable[[Page], Awaitable[None]] | None = None,
         before_operation: Callable[[], Awaitable[None]] | None = None,
         on_rate_limited: Callable[[str | None], None] | None = None,
+        on_raw_item_ids: Callable[[int, tuple[str, ...]], None] | None = None,
+        on_selector_fallback: Callable[[str, int], None] | None = None,
     ) -> None:
         if readiness_timeout_ms <= 0 or selector_timeout_ms <= 0:
             raise ValueError("readiness and selector timeouts must be positive")
@@ -98,8 +100,11 @@ class CatalogAdapter:
         self._on_authentication_required = on_authentication_required
         self._before_operation = before_operation
         self._on_rate_limited = on_rate_limited
+        self._on_raw_item_ids = on_raw_item_ids
+        self._on_selector_fallback = on_selector_fallback
         self._last_error_response: Response | None = None
         self._fallbacks_used: list[str] = []
+        self._page_number = 1
         self._page.on("response", self._capture_error_response)
 
     async def extract(
@@ -109,6 +114,7 @@ class CatalogAdapter:
         start_page: int = 1,
         initial_page: int = 1,
         on_page: Callable[[int, tuple[CatalogRecord, ...]], Awaitable[None]] | None = None,
+        on_reprocessed_page: Callable[[int], None] | None = None,
     ) -> CatalogResult:
         """Read pages from a checkpoint, navigating through prior pages as needed.
 
@@ -138,8 +144,11 @@ class CatalogAdapter:
         records: list[CatalogRecord] = []
         page_number = initial_page
         while True:
+            self._page_number = page_number
             await self._wait_for_page(page_number)
             if page_number < start_page:
+                if on_reprocessed_page is not None:
+                    on_reprocessed_page(page_number)
                 next_page = await self._resolve_next_page()
                 if next_page is None:
                     raise ExtractionContractError(
@@ -157,7 +166,7 @@ class CatalogAdapter:
                 page_number += 1
                 continue
 
-            page_records = tuple(await self._read_records())
+            page_records = tuple(await self._read_records(page_number))
             next_page = await self._resolve_next_page()
             if page_number > 1 and not page_records and next_page is None:
                 return CatalogResult(
@@ -251,6 +260,8 @@ class CatalogAdapter:
     def _record_fallback(self, fallback: str) -> None:
         if fallback not in self._fallbacks_used:
             self._fallbacks_used.append(fallback)
+        if self._on_selector_fallback is not None:
+            self._on_selector_fallback(fallback, self._page_number)
 
     async def _wait_for_page(self, page_number: int) -> None:
         while True:
@@ -356,7 +367,7 @@ class CatalogAdapter:
         if response.status >= 400:
             self._last_error_response = response
 
-    async def _read_records(self) -> list[CatalogRecord]:
+    async def _read_records(self, page_number: int) -> list[CatalogRecord]:
         catalog = self._page.get_by_test_id(self._selectors.catalog)
         items = await self._resolve_items(catalog)
         records: list[CatalogRecord] = []
@@ -378,6 +389,8 @@ class CatalogAdapter:
             if not price.is_finite():
                 raise ExtractionContractError("catalog item has an invalid price")
             records.append(CatalogRecord(item_id, name, price, self._page.url))
+        if self._on_raw_item_ids is not None:
+            self._on_raw_item_ids(page_number, tuple(record.item_id for record in records))
         return self._deduplicate_page_records(records)
 
     @staticmethod

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
 from playwright.async_api import Page, Response
@@ -20,6 +21,7 @@ class BrowserAuthenticator:
         *,
         max_attempts: int = 2,
         timeout_ms: int = 10_000,
+        on_login_success: Callable[[], None] | None = None,
     ) -> None:
         if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts <= 0:
             raise ValueError("max_attempts must be a positive integer")
@@ -30,6 +32,7 @@ class BrowserAuthenticator:
         self._max_attempts = max_attempts
         self._timeout_ms = timeout_ms
         self._attempts = 0
+        self._on_login_success = on_login_success
 
     async def authenticate_if_required(self, page: Page) -> None:
         """Authenticate if the current browser location is a login form."""
@@ -70,6 +73,8 @@ class BrowserAuthenticator:
             raise AuthenticationError(f"login failed with HTTP {response.status}")
         if _is_login_page(page.url):
             raise AuthenticationError("login did not return to the requested catalog page")
+        if self._on_login_success is not None:
+            self._on_login_success()
 
 
 def _is_login_page(url: str) -> bool:

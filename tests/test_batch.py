@@ -329,7 +329,9 @@ def test_concurrent_jobs_use_separate_browser_scopes_and_persist_independently(
             start_page: int,
             initial_page: int,
             on_page: Callable[[int, tuple[CatalogRecord, ...]], Awaitable[None]],
+            on_reprocessed_page: Callable[[int], None] | None = None,
         ) -> SimpleNamespace:
+            del on_reprocessed_page
             record = CatalogRecord(
                 item_id=f"item-{self.page.context_id}",
                 name=self.page.url.rsplit("/", 1)[-1],
