@@ -41,6 +41,7 @@ from resilient_browser_automation.errors import (
 )
 from resilient_browser_automation.events import ExecutionEventLog, redact_sensitive_text
 from resilient_browser_automation.failure_artifacts import FailureArtifactCapture
+from resilient_browser_automation.gauntlet_evidence import GauntletEvidenceRecorder
 from resilient_browser_automation.rate_limiting import limiter_for_target
 from resilient_browser_automation.results import JobOutcome
 from resilient_browser_automation.retry import RetryPolicy
@@ -83,6 +84,9 @@ class _RunOptions:
     failure_artifact_timeout_seconds: float = 3.0
     failure_artifact_max_bytes: int = 5 * 1024 * 1024
     failure_artifact_retention: int = 20
+    gauntlet_evidence_path: Path | None = None
+    gauntlet_level: int | None = None
+    gauntlet_run_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +149,12 @@ def build_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="collect one catalog into SQLite")
     run.add_argument("--url", required=True, help="absolute catalog URL")
     _add_execution_options(run)
+    run.add_argument(
+        "--gauntlet-evidence",
+        type=Path,
+        help="write schema v1 evidence from observed Test Stand browser activity",
+    )
+    run.add_argument("--gauntlet-level", type=int, choices=range(1, 11))
 
     batch = commands.add_parser("run-batch", help="collect jobs from a JSON Lines file")
     batch.add_argument("--input", required=True, type=Path, help="UTF-8 JSON Lines job input")
@@ -273,6 +283,16 @@ def _options_from_args(args: argparse.Namespace) -> _RunOptions:
         or args.resume_allow_query_change
     ):
         raise ConfigurationError("resume URL options require --resume")
+    evidence_path = getattr(args, "gauntlet_evidence", None)
+    gauntlet_level = getattr(args, "gauntlet_level", None)
+    gauntlet_run_id: str | None = None
+    if (evidence_path is None) != (gauntlet_level is None):
+        raise ConfigurationError("--gauntlet-evidence and --gauntlet-level must be used together")
+    if evidence_path is not None:
+        try:
+            gauntlet_run_id = GauntletEvidenceRecorder.run_id_from_url(args.url)
+        except ValueError as error:
+            raise ConfigurationError(str(error)) from error
     if args.resume_page_parameter and not args.resume_page_parameter.strip():
         raise ConfigurationError("--resume-page-parameter must not be empty")
     selectors = CatalogSelectors(
@@ -317,6 +337,9 @@ def _options_from_args(args: argparse.Namespace) -> _RunOptions:
         args.failure_artifact_timeout_seconds,
         args.failure_artifact_max_bytes,
         args.failure_artifact_retention,
+        evidence_path,
+        gauntlet_level,
+        gauntlet_run_id,
     )
 
 
@@ -552,6 +575,8 @@ def _summary(
     observability_errors: int = 0,
     failure_artifact_manifest: str | None = None,
     artifact_warning: str | None = None,
+    gauntlet_evidence: str | None = None,
+    gauntlet_evidence_warning: str | None = None,
 ) -> dict[str, Any]:
     return {
         "job_id": job.job_id,
@@ -576,6 +601,8 @@ def _summary(
         "selector_fallbacks": list(selector_fallbacks),
         "failure_artifact_manifest": failure_artifact_manifest,
         "artifact_warning": artifact_warning,
+        "gauntlet_evidence": gauntlet_evidence,
+        "gauntlet_evidence_warning": gauntlet_evidence_warning,
     }
 
 
@@ -682,9 +709,24 @@ async def _execute_owned(
     artifact_manifest: str | None = None
     artifact_warning: str | None = None
     terminal_error: BaseException | None = None
+    evidence_recorder: GauntletEvidenceRecorder | None = None
+    evidence_path: str | None = None
+    evidence_warning: str | None = None
     exit_code = _EXECUTION_FAILURE
 
     try:
+        if options.gauntlet_evidence_path is not None:
+            try:
+                evidence_recorder = GauntletEvidenceRecorder(
+                    path=options.gauntlet_evidence_path,
+                    level=cast(int, options.gauntlet_level),
+                    run_id=cast(str, options.gauntlet_run_id),
+                )
+            except (OSError, ValueError, json.JSONDecodeError) as error:
+                evidence_warning = (
+                    "Gauntlet evidence could not be initialized "
+                    f"({type(error).__name__}); execution continued"
+                )
         await store.initialize()
         initial_page = 1
         navigation_url = job.target_url
@@ -757,6 +799,8 @@ async def _execute_owned(
             start_page = 1
         created = True
         await store.set_job_state(job.job_id, JobState.RUNNING)
+        if evidence_recorder is not None and options.resume:
+            evidence_recorder.begin_resume(checkpoint_page, start_page)
         event_log.emit("job_started", job_id=job.job_id, run_id=run_id)
         if options.resume:
             event_log.emit(
@@ -809,6 +853,8 @@ async def _execute_owned(
                     context_ref = getattr(browser_job, "context", None)
                     if capture is not None and context_ref is not None:
                         await capture.start_trace(context_ref)
+                    if evidence_recorder is not None and page_ref is not None:
+                        evidence_recorder.attach(page_ref)
                     try:
                         yield browser_job
                     except BaseException:
@@ -829,6 +875,11 @@ async def _execute_owned(
                             job.target.password,
                             max_attempts=options.max_login_attempts,
                             timeout_ms=int(options.worker.operation_timeout_seconds * 1000),
+                            on_login_success=(
+                                evidence_recorder.record_login_success
+                                if evidence_recorder is not None
+                                else None
+                            ),
                         )
                         if response is None:
                             raise TransientTargetError("catalog navigation returned no response")
@@ -853,6 +904,8 @@ async def _execute_owned(
                             page_number: int, records: tuple[CatalogRecord, ...]
                         ) -> None:
                             nonlocal raw_records_extracted, checkpoint_page
+                            if evidence_recorder is not None:
+                                evidence_recorder.record_checkpoint_before_resume(checkpoint_page)
                             raw_records_extracted += len(records)
                             event_log.emit(
                                 "page_extracted",
@@ -882,11 +935,26 @@ async def _execute_owned(
                                 retry_after,
                                 fallback_seconds=options.worker.retry.initial_delay_seconds,
                             ),
+                            on_raw_item_ids=(
+                                evidence_recorder.record_raw_item_ids
+                                if evidence_recorder is not None
+                                else None
+                            ),
+                            on_selector_fallback=(
+                                evidence_recorder.record_selector_fallback
+                                if evidence_recorder is not None
+                                else None
+                            ),
                         ).extract(
                             page_limit=page_limit,
                             start_page=start_page,
                             initial_page=initial_page,
                             on_page=persist_page,
+                            on_reprocessed_page=(
+                                evidence_recorder.record_reprocessed_page
+                                if evidence_recorder is not None
+                                else None
+                            ),
                         )
                         return result.end_reason.value, result.fallbacks_used
                 raise AssertionError("browser job exited without a collection result")
@@ -916,12 +984,23 @@ async def _execute_owned(
                     retry_delay_ms=round(delay * 1000),
                 )
 
+            def report_retry_wait(
+                attempt: int,
+                error: TransientTargetError,
+                delay: float,
+                actual_wait: float,
+            ) -> None:
+                del attempt, error, delay
+                if evidence_recorder is not None:
+                    evidence_recorder.record_retry_wait(actual_wait)
+
             try:
                 end_reason, selector_fallbacks = await RetryPolicy(
                     options.worker.retry,
                     job_timeout_seconds=options.worker.job_timeout_seconds,
                     operation_timeout_seconds=options.worker.operation_timeout_seconds,
                     on_retry=report_retry,
+                    on_retry_wait=report_retry_wait,
                 ).run(collect_browser_job)
                 event_log.emit(
                     "attempt_succeeded",
@@ -1049,6 +1128,19 @@ async def _execute_owned(
                 f"({type(capture_error).__name__}); original error was preserved"
             )
 
+    if evidence_recorder is not None:
+        evidence_recorder.finalize_progress(
+            checkpoint_page=checkpoint_page,
+            failed=outcome is JobOutcome.FAILED,
+        )
+        try:
+            evidence_path = await evidence_recorder.write()
+        except Exception as evidence_error:
+            evidence_warning = (
+                "Gauntlet evidence could not be written "
+                f"({type(evidence_error).__name__}); observed job outcome was preserved"
+            )
+
     terminal_event = {
         JobOutcome.COMPLETED: "job_completed",
         JobOutcome.INCOMPLETE: "job_incomplete",
@@ -1091,6 +1183,8 @@ async def _execute_owned(
             selector_fallbacks=selector_fallbacks,
             failure_artifact_manifest=artifact_manifest,
             artifact_warning=artifact_warning,
+            gauntlet_evidence=evidence_path,
+            gauntlet_evidence_warning=evidence_warning,
         ),
         error_message,
     )
