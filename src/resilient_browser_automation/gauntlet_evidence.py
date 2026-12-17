@@ -30,6 +30,7 @@ class GauntletEvidenceRecorder:
         self._request_starts: dict[int, float] = {}
         self._last_retry_page: int | None = None
         self._pending_session_page: int | None = None
+        self._last_committed_page = 0
         self._response_tasks: set[asyncio.Task[None]] = set()
         self._load_existing()
 
@@ -79,6 +80,8 @@ class GauntletEvidenceRecorder:
             # at this point is therefore an observed session expiry. Classify it
             # synchronously so the following 200 response cannot race this update.
             self.session_expirations += 1
+            if self._last_committed_page > 0 and self.checkpoint_after_page is None:
+                self.checkpoint_after_page = self._last_committed_page
             self._pending_session_page = page_number
             self._last_retry_page = page_number
 
@@ -114,10 +117,18 @@ class GauntletEvidenceRecorder:
     def begin_resume(self, checkpoint_page: int, resumed_at_page: int) -> None:
         if checkpoint_page > 0:
             self.checkpoint_after_page = checkpoint_page
+            self._last_committed_page = checkpoint_page
         self.resumed_at_page = resumed_at_page
 
+    def record_page_committed(self, page_number: int) -> None:
+        self._last_committed_page = max(self._last_committed_page, page_number)
+
     def record_checkpoint_before_resume(self, checkpoint_page: int) -> None:
-        if checkpoint_page > 0 and self.resumed_at_page is not None:
+        if (
+            checkpoint_page > 0
+            and self.resumed_at_page is not None
+            and self.checkpoint_after_page is None
+        ):
             self.checkpoint_after_page = checkpoint_page
 
     def finalize_progress(self, *, checkpoint_page: int, failed: bool) -> None:

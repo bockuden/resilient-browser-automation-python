@@ -917,6 +917,8 @@ async def _execute_owned(
                             )
                             await store.save_page(job.job_id, page_number, records)
                             checkpoint_page = page_number
+                            if evidence_recorder is not None:
+                                evidence_recorder.record_page_committed(page_number)
                             event_log.emit(
                                 "page_committed",
                                 job_id=job.job_id,

@@ -140,6 +140,7 @@ def test_live_retry_evidence_contains_observed_statuses_and_waits(
                 "selector_failure_page": 2,
             },
         ),
+        (5, "duplicates", 3, {}),
         (7, "success", 4, {"protected": True, "expire_session_after_page": 2}),
     ],
 )
@@ -186,7 +187,12 @@ def test_live_recovery_observations_match_the_published_schema(
         assert evidence["logins"] == 1
     elif level == 4:
         assert evidence["selector_changes_handled"] == ["next_page@2"]
+    elif level == 5:
+        raw_ids = [item_id for page in evidence["pages"] for item_id in page["item_ids"]]
+        assert len(raw_ids) == 15
+        assert len(set(raw_ids)) == 13
     elif level == 7:
         assert evidence["session_expirations"] == 1
         assert evidence["logins"] == 2
+        assert evidence["checkpoint_after_page"] == 2
         assert evidence["resumed_at_page"] == 3
