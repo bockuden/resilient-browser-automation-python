@@ -271,8 +271,8 @@ Worker-level tests will also cover forced process termination, transaction
 failure windows, browser loss, and cancellation. These checks complement the
 target-server scenarios.
 
-**All ten Gauntlet levels are planned; no level is currently claimed as passed
-by this Python implementation.** Track the work in
+**Gauntlet levels 1–5 pass the live browser, validator, and SQLite checks.**
+See the [reproduction commands](GAUNTLET_LEVELS_1_5.md). Track the remaining work in
 [M4 — Reproducible evidence](https://github.com/bockuden/resilient-browser-automation-python/milestone/4).
 
 ## Engineering walkthroughs

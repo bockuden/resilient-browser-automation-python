@@ -189,7 +189,7 @@ def _add_execution_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--resume-page-parameter",
-        help="target query parameter that directly loads the next page (for example resume_page)",
+        help="target query parameter that directly loads a page for retries or resume",
     )
     parser.add_argument(
         "--resume-drop-query-parameter",
