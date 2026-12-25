@@ -189,7 +189,7 @@ def _add_execution_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--resume-page-parameter",
-        help="target query parameter that directly loads the next page (for example resume_page)",
+        help="target query parameter that directly loads a page for retries or resume",
     )
     parser.add_argument(
         "--resume-drop-query-parameter",
@@ -277,11 +277,7 @@ def _options_from_args(args: argparse.Namespace) -> _RunOptions:
     )
     if args.resume and not args.job_id:
         raise ConfigurationError("--resume requires an existing --job-id")
-    if not args.resume and (
-        args.resume_page_parameter
-        or args.resume_drop_query_parameter
-        or args.resume_allow_query_change
-    ):
+    if not args.resume and (args.resume_drop_query_parameter or args.resume_allow_query_change):
         raise ConfigurationError("resume URL options require --resume")
     evidence_path = getattr(args, "gauntlet_evidence", None)
     gauntlet_level = getattr(args, "gauntlet_level", None)
@@ -812,6 +808,16 @@ async def _execute_owned(
 
         async def collect_browser_job() -> tuple[str, tuple[str, ...]]:
             nonlocal attempt_count, attempt_started_at, active_capture
+            nonlocal start_page, initial_page, navigation_url
+            if options.resume_page_parameter and checkpoint_page >= start_page:
+                start_page = checkpoint_page + 1
+                initial_page = start_page
+                navigation_url = _resume_navigation_url(
+                    job.target_url,
+                    dropped_parameters=set(options.resume_drop_query_parameters),
+                    page_parameter=options.resume_page_parameter,
+                    page_number=start_page,
+                )
             attempt_count += 1
             attempt_started_at = time.monotonic()
             event_log.emit(
@@ -1003,6 +1009,9 @@ async def _execute_owned(
                     operation_timeout_seconds=options.worker.operation_timeout_seconds,
                     on_retry=report_retry,
                     on_retry_wait=report_retry_wait,
+                    retry_key=(
+                        (lambda: checkpoint_page) if options.resume_page_parameter else None
+                    ),
                 ).run(collect_browser_job)
                 event_log.emit(
                     "attempt_succeeded",

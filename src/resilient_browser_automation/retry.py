@@ -37,6 +37,7 @@ class RetryPolicy:
         random_value: Callable[[], float] = random.random,
         on_retry: Callable[[int, TransientTargetError, float, int], None] | None = None,
         on_retry_wait: Callable[[int, TransientTargetError, float, float], None] | None = None,
+        retry_key: Callable[[], object] | None = None,
     ) -> None:
         if not math.isfinite(job_timeout_seconds) or job_timeout_seconds <= 0:
             raise ValueError("job_timeout_seconds must be positive and finite")
@@ -53,12 +54,16 @@ class RetryPolicy:
         self._random_value = random_value
         self._on_retry = on_retry
         self._on_retry_wait = on_retry_wait
+        self._retry_key = retry_key
 
     async def run(self, operation: Callable[[], Awaitable[T]]) -> T:
         """Execute an awaitable with classified retries and a total deadline."""
 
         deadline = self._monotonic() + self._job_timeout_seconds
-        for attempt in range(1, self._settings.max_attempts + 1):
+        attempt = 0
+        last_key: object = object()
+        while True:
+            attempt += 1
             attempt_started = self._monotonic()
             remaining = deadline - self._monotonic()
             if remaining <= 0:
@@ -82,6 +87,11 @@ class RetryPolicy:
                 retry_error = error
             if retry_error is None:
                 retry_error = TransientTargetError("operation timed out")
+            if self._retry_key is not None:
+                key = self._retry_key()
+                if key != last_key:
+                    attempt = 1
+                    last_key = key
             if attempt >= self._settings.max_attempts:
                 raise retry_error
             delay = self._delay_before_retry(attempt, retry_error.retry_after)
@@ -122,7 +132,6 @@ class RetryPolicy:
                         )
                     except Exception:
                         pass
-        raise AssertionError("retry loop exited without a result or exception")
 
     def _delay_before_retry(self, attempt: int, retry_after: str | None) -> float:
         server_delay = parse_retry_after(retry_after, now=self._wall_time())
