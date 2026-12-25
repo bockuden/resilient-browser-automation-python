@@ -42,3 +42,17 @@ Level 2 configures `--resume-page-parameter resume_page` so a transient retry
 starts at the first uncommitted page. Each page has a bounded retry budget and
 all attempts share the job deadline. For targets without direct page addressing,
 omit this option and retain the worker's existing retry behavior.
+
+The [retained evidence](evidence/gauntlet/levels-1-5/verification.json) includes
+validator reports, independently read database values, the source revision, and
+runtime versions. Each level also has its own validator input file. To export a
+new complete run, use a clean committed revision and run
+
+```powershell
+uv run --locked pytest -m integration tests/integration/test_gauntlet_levels_1_5.py --basetemp artifacts/gauntlet/verified
+uv run --locked python scripts/export_gauntlet_evidence.py artifacts/gauntlet/verified evidence/gauntlet/levels-1-5
+```
+
+The export command revalidates all five files and reads the corresponding
+databases before writing the reports. It records the current Git revision, so
+keep the same revision checked out for the test and export commands.

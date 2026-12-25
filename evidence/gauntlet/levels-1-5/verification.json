@@ -1,0 +1,483 @@
+{
+  "generated_at_utc": "2026-12-25T08:35:02.105440+00:00",
+  "levels": {
+    "1": {
+      "database": {
+        "checkpoint_page": 3,
+        "items": [
+          [
+            "item-001",
+            "Catalog item 1",
+            "1.99"
+          ],
+          [
+            "item-002",
+            "Catalog item 2",
+            "2.99"
+          ],
+          [
+            "item-003",
+            "Catalog item 3",
+            "3.99"
+          ],
+          [
+            "item-004",
+            "Catalog item 4",
+            "4.99"
+          ],
+          [
+            "item-005",
+            "Catalog item 5",
+            "5.99"
+          ],
+          [
+            "item-006",
+            "Catalog item 6",
+            "6.99"
+          ],
+          [
+            "item-007",
+            "Catalog item 7",
+            "7.99"
+          ],
+          [
+            "item-008",
+            "Catalog item 8",
+            "8.99"
+          ],
+          [
+            "item-009",
+            "Catalog item 9",
+            "9.99"
+          ],
+          [
+            "item-010",
+            "Catalog item 10",
+            "10.99"
+          ],
+          [
+            "item-011",
+            "Catalog item 11",
+            "11.99"
+          ],
+          [
+            "item-012",
+            "Catalog item 12",
+            "12.99"
+          ],
+          [
+            "item-013",
+            "Catalog item 13",
+            "13.99"
+          ],
+          [
+            "item-014",
+            "Catalog item 14",
+            "14.99"
+          ],
+          [
+            "item-015",
+            "Catalog item 15",
+            "15.99"
+          ]
+        ],
+        "state": "completed"
+      },
+      "validation": {
+        "errors": [],
+        "level": 1,
+        "metrics": {
+          "duplicates_removed": 0,
+          "pages_processed": 3,
+          "rendered_items": 15,
+          "retryable_failures": 0,
+          "unique_items": 15
+        },
+        "objective": "Collect the exact 15-item dataset from three successful pages.",
+        "passed": true,
+        "schema_version": 1
+      }
+    },
+    "2": {
+      "database": {
+        "checkpoint_page": 3,
+        "items": [
+          [
+            "item-001",
+            "Catalog item 1",
+            "1.99"
+          ],
+          [
+            "item-002",
+            "Catalog item 2",
+            "2.99"
+          ],
+          [
+            "item-003",
+            "Catalog item 3",
+            "3.99"
+          ],
+          [
+            "item-004",
+            "Catalog item 4",
+            "4.99"
+          ],
+          [
+            "item-005",
+            "Catalog item 5",
+            "5.99"
+          ],
+          [
+            "item-006",
+            "Catalog item 6",
+            "6.99"
+          ],
+          [
+            "item-007",
+            "Catalog item 7",
+            "7.99"
+          ],
+          [
+            "item-008",
+            "Catalog item 8",
+            "8.99"
+          ],
+          [
+            "item-009",
+            "Catalog item 9",
+            "9.99"
+          ],
+          [
+            "item-010",
+            "Catalog item 10",
+            "10.99"
+          ],
+          [
+            "item-011",
+            "Catalog item 11",
+            "11.99"
+          ],
+          [
+            "item-012",
+            "Catalog item 12",
+            "12.99"
+          ],
+          [
+            "item-013",
+            "Catalog item 13",
+            "13.99"
+          ],
+          [
+            "item-014",
+            "Catalog item 14",
+            "14.99"
+          ],
+          [
+            "item-015",
+            "Catalog item 15",
+            "15.99"
+          ]
+        ],
+        "state": "completed"
+      },
+      "validation": {
+        "errors": [],
+        "level": 2,
+        "metrics": {
+          "duplicates_removed": 0,
+          "pages_processed": 3,
+          "rendered_items": 15,
+          "retryable_failures": 6,
+          "unique_items": 15
+        },
+        "objective": "Recover after two 503 responses per page while respecting Retry-After.",
+        "passed": true,
+        "schema_version": 1
+      }
+    },
+    "3": {
+      "database": {
+        "checkpoint_page": 3,
+        "items": [
+          [
+            "item-001",
+            "Catalog item 1",
+            "1.99"
+          ],
+          [
+            "item-002",
+            "Catalog item 2",
+            "2.99"
+          ],
+          [
+            "item-003",
+            "Catalog item 3",
+            "3.99"
+          ],
+          [
+            "item-004",
+            "Catalog item 4",
+            "4.99"
+          ],
+          [
+            "item-005",
+            "Catalog item 5",
+            "5.99"
+          ],
+          [
+            "item-006",
+            "Catalog item 6",
+            "6.99"
+          ],
+          [
+            "item-007",
+            "Catalog item 7",
+            "7.99"
+          ],
+          [
+            "item-008",
+            "Catalog item 8",
+            "8.99"
+          ],
+          [
+            "item-009",
+            "Catalog item 9",
+            "9.99"
+          ],
+          [
+            "item-010",
+            "Catalog item 10",
+            "10.99"
+          ],
+          [
+            "item-011",
+            "Catalog item 11",
+            "11.99"
+          ],
+          [
+            "item-012",
+            "Catalog item 12",
+            "12.99"
+          ],
+          [
+            "item-013",
+            "Catalog item 13",
+            "13.99"
+          ],
+          [
+            "item-014",
+            "Catalog item 14",
+            "14.99"
+          ],
+          [
+            "item-015",
+            "Catalog item 15",
+            "15.99"
+          ]
+        ],
+        "state": "completed"
+      },
+      "validation": {
+        "errors": [],
+        "level": 3,
+        "metrics": {
+          "duplicates_removed": 0,
+          "pages_processed": 3,
+          "rendered_items": 15,
+          "retryable_failures": 0,
+          "unique_items": 15
+        },
+        "objective": "Authenticate once and collect all three protected catalog pages.",
+        "passed": true,
+        "schema_version": 1
+      }
+    },
+    "4": {
+      "database": {
+        "checkpoint_page": 3,
+        "items": [
+          [
+            "item-001",
+            "Catalog item 1",
+            "1.99"
+          ],
+          [
+            "item-002",
+            "Catalog item 2",
+            "2.99"
+          ],
+          [
+            "item-003",
+            "Catalog item 3",
+            "3.99"
+          ],
+          [
+            "item-004",
+            "Catalog item 4",
+            "4.99"
+          ],
+          [
+            "item-005",
+            "Catalog item 5",
+            "5.99"
+          ],
+          [
+            "item-006",
+            "Catalog item 6",
+            "6.99"
+          ],
+          [
+            "item-007",
+            "Catalog item 7",
+            "7.99"
+          ],
+          [
+            "item-008",
+            "Catalog item 8",
+            "8.99"
+          ],
+          [
+            "item-009",
+            "Catalog item 9",
+            "9.99"
+          ],
+          [
+            "item-010",
+            "Catalog item 10",
+            "10.99"
+          ],
+          [
+            "item-011",
+            "Catalog item 11",
+            "11.99"
+          ],
+          [
+            "item-012",
+            "Catalog item 12",
+            "12.99"
+          ],
+          [
+            "item-013",
+            "Catalog item 13",
+            "13.99"
+          ],
+          [
+            "item-014",
+            "Catalog item 14",
+            "14.99"
+          ],
+          [
+            "item-015",
+            "Catalog item 15",
+            "15.99"
+          ]
+        ],
+        "state": "completed"
+      },
+      "validation": {
+        "errors": [],
+        "level": 4,
+        "metrics": {
+          "duplicates_removed": 0,
+          "pages_processed": 3,
+          "rendered_items": 15,
+          "retryable_failures": 0,
+          "unique_items": 15
+        },
+        "objective": "Handle the changed next-page locator on page 2 and finish pagination.",
+        "passed": true,
+        "schema_version": 1
+      }
+    },
+    "5": {
+      "database": {
+        "checkpoint_page": 3,
+        "items": [
+          [
+            "item-001",
+            "Catalog item 1",
+            "1.99"
+          ],
+          [
+            "item-002",
+            "Catalog item 2",
+            "2.99"
+          ],
+          [
+            "item-003",
+            "Catalog item 3",
+            "3.99"
+          ],
+          [
+            "item-004",
+            "Catalog item 4",
+            "4.99"
+          ],
+          [
+            "item-005",
+            "Catalog item 5",
+            "5.99"
+          ],
+          [
+            "item-007",
+            "Catalog item 7",
+            "7.99"
+          ],
+          [
+            "item-008",
+            "Catalog item 8",
+            "8.99"
+          ],
+          [
+            "item-009",
+            "Catalog item 9",
+            "9.99"
+          ],
+          [
+            "item-010",
+            "Catalog item 10",
+            "10.99"
+          ],
+          [
+            "item-012",
+            "Catalog item 12",
+            "12.99"
+          ],
+          [
+            "item-013",
+            "Catalog item 13",
+            "13.99"
+          ],
+          [
+            "item-014",
+            "Catalog item 14",
+            "14.99"
+          ],
+          [
+            "item-015",
+            "Catalog item 15",
+            "15.99"
+          ]
+        ],
+        "state": "completed"
+      },
+      "validation": {
+        "errors": [],
+        "level": 5,
+        "metrics": {
+          "duplicates_removed": 2,
+          "pages_processed": 3,
+          "rendered_items": 15,
+          "retryable_failures": 0,
+          "unique_items": 13
+        },
+        "objective": "Reduce 15 rendered items to the exact 13-item unique dataset.",
+        "passed": true,
+        "schema_version": 1
+      }
+    }
+  },
+  "python": "3.13.14",
+  "source_revision": "02a67dd85b5f2958822b66919a2e310150752ed3",
+  "test_stand": "1.2.0"
+}
