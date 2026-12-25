@@ -133,6 +133,34 @@ def test_retry_policy_reports_measured_wait_separately_from_requested_delay() ->
     assert observed_waits == [(0.5, 0.625)]
 
 
+def test_retry_budget_resets_on_progress_without_resetting_deadline() -> None:
+    now = [0.0]
+    page = [1]
+    attempts = [0, 0, 0]
+
+    async def sleep(delay: float) -> None:
+        now[0] += delay
+
+    async def operation() -> str:
+        while page[0] <= 3:
+            attempts[page[0] - 1] += 1
+            if attempts[page[0] - 1] < 3:
+                raise TransientTargetError("temporary", retry_after="1")
+            page[0] += 1
+        return "done"
+
+    policy = RetryPolicy(
+        RetrySettings(max_attempts=3),
+        job_timeout_seconds=7,
+        monotonic=lambda: now[0],
+        sleep=sleep,
+        retry_key=lambda: page[0],
+    )
+    assert asyncio.run(policy.run(operation)) == "done"
+    assert attempts == [3, 3, 3]
+    assert now[0] == 6
+
+
 @pytest.mark.parametrize(
     ("header", "expected_wait"),
     [
