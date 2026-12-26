@@ -1,0 +1,349 @@
+{
+  "generated_at_utc": "2026-12-26T14:11:28.063180+00:00",
+  "levels": {
+    "6": {
+      "database": {
+        "checkpoint_page": 4,
+        "items": [
+          [
+            "item-001",
+            "Catalog item 1",
+            "1.99"
+          ],
+          [
+            "item-002",
+            "Catalog item 2",
+            "2.99"
+          ],
+          [
+            "item-003",
+            "Catalog item 3",
+            "3.99"
+          ],
+          [
+            "item-004",
+            "Catalog item 4",
+            "4.99"
+          ],
+          [
+            "item-005",
+            "Catalog item 5",
+            "5.99"
+          ],
+          [
+            "item-006",
+            "Catalog item 6",
+            "6.99"
+          ],
+          [
+            "item-007",
+            "Catalog item 7",
+            "7.99"
+          ],
+          [
+            "item-008",
+            "Catalog item 8",
+            "8.99"
+          ],
+          [
+            "item-009",
+            "Catalog item 9",
+            "9.99"
+          ],
+          [
+            "item-010",
+            "Catalog item 10",
+            "10.99"
+          ],
+          [
+            "item-011",
+            "Catalog item 11",
+            "11.99"
+          ],
+          [
+            "item-012",
+            "Catalog item 12",
+            "12.99"
+          ],
+          [
+            "item-013",
+            "Catalog item 13",
+            "13.99"
+          ],
+          [
+            "item-014",
+            "Catalog item 14",
+            "14.99"
+          ],
+          [
+            "item-015",
+            "Catalog item 15",
+            "15.99"
+          ],
+          [
+            "item-016",
+            "Catalog item 16",
+            "16.99"
+          ],
+          [
+            "item-017",
+            "Catalog item 17",
+            "17.99"
+          ],
+          [
+            "item-018",
+            "Catalog item 18",
+            "18.99"
+          ],
+          [
+            "item-019",
+            "Catalog item 19",
+            "19.99"
+          ],
+          [
+            "item-020",
+            "Catalog item 20",
+            "20.99"
+          ]
+        ],
+        "state": "completed"
+      },
+      "validation": {
+        "errors": [],
+        "level": 6,
+        "metrics": {
+          "duplicates_removed": 0,
+          "pages_processed": 4,
+          "rendered_items": 20,
+          "retryable_failures": 0,
+          "unique_items": 20
+        },
+        "objective": "Checkpoint after page 2 and resume from page 3 without reprocessing.",
+        "passed": true,
+        "schema_version": 1
+      }
+    },
+    "7": {
+      "database": {
+        "checkpoint_page": 4,
+        "items": [
+          [
+            "item-001",
+            "Catalog item 1",
+            "1.99"
+          ],
+          [
+            "item-002",
+            "Catalog item 2",
+            "2.99"
+          ],
+          [
+            "item-003",
+            "Catalog item 3",
+            "3.99"
+          ],
+          [
+            "item-004",
+            "Catalog item 4",
+            "4.99"
+          ],
+          [
+            "item-005",
+            "Catalog item 5",
+            "5.99"
+          ],
+          [
+            "item-006",
+            "Catalog item 6",
+            "6.99"
+          ],
+          [
+            "item-007",
+            "Catalog item 7",
+            "7.99"
+          ],
+          [
+            "item-008",
+            "Catalog item 8",
+            "8.99"
+          ],
+          [
+            "item-009",
+            "Catalog item 9",
+            "9.99"
+          ],
+          [
+            "item-010",
+            "Catalog item 10",
+            "10.99"
+          ],
+          [
+            "item-011",
+            "Catalog item 11",
+            "11.99"
+          ],
+          [
+            "item-012",
+            "Catalog item 12",
+            "12.99"
+          ],
+          [
+            "item-013",
+            "Catalog item 13",
+            "13.99"
+          ],
+          [
+            "item-014",
+            "Catalog item 14",
+            "14.99"
+          ],
+          [
+            "item-015",
+            "Catalog item 15",
+            "15.99"
+          ],
+          [
+            "item-016",
+            "Catalog item 16",
+            "16.99"
+          ],
+          [
+            "item-017",
+            "Catalog item 17",
+            "17.99"
+          ],
+          [
+            "item-018",
+            "Catalog item 18",
+            "18.99"
+          ],
+          [
+            "item-019",
+            "Catalog item 19",
+            "19.99"
+          ],
+          [
+            "item-020",
+            "Catalog item 20",
+            "20.99"
+          ]
+        ],
+        "state": "completed"
+      },
+      "validation": {
+        "errors": [],
+        "level": 7,
+        "metrics": {
+          "duplicates_removed": 0,
+          "pages_processed": 4,
+          "rendered_items": 20,
+          "retryable_failures": 0,
+          "unique_items": 20
+        },
+        "objective": "Re-authenticate after page 2 and resume at page 3.",
+        "passed": true,
+        "schema_version": 1
+      }
+    },
+    "8": {
+      "database": {
+        "checkpoint_page": 3,
+        "items": [
+          [
+            "item-001",
+            "Catalog item 1",
+            "1.99"
+          ],
+          [
+            "item-002",
+            "Catalog item 2",
+            "2.99"
+          ],
+          [
+            "item-003",
+            "Catalog item 3",
+            "3.99"
+          ],
+          [
+            "item-004",
+            "Catalog item 4",
+            "4.99"
+          ],
+          [
+            "item-005",
+            "Catalog item 5",
+            "5.99"
+          ],
+          [
+            "item-006",
+            "Catalog item 6",
+            "6.99"
+          ],
+          [
+            "item-007",
+            "Catalog item 7",
+            "7.99"
+          ],
+          [
+            "item-008",
+            "Catalog item 8",
+            "8.99"
+          ],
+          [
+            "item-009",
+            "Catalog item 9",
+            "9.99"
+          ],
+          [
+            "item-010",
+            "Catalog item 10",
+            "10.99"
+          ],
+          [
+            "item-011",
+            "Catalog item 11",
+            "11.99"
+          ],
+          [
+            "item-012",
+            "Catalog item 12",
+            "12.99"
+          ],
+          [
+            "item-013",
+            "Catalog item 13",
+            "13.99"
+          ],
+          [
+            "item-014",
+            "Catalog item 14",
+            "14.99"
+          ],
+          [
+            "item-015",
+            "Catalog item 15",
+            "15.99"
+          ]
+        ],
+        "state": "completed"
+      },
+      "validation": {
+        "errors": [],
+        "level": 8,
+        "metrics": {
+          "duplicates_removed": 0,
+          "pages_processed": 3,
+          "rendered_items": 15,
+          "retryable_failures": 6,
+          "unique_items": 15
+        },
+        "objective": "Recover after two 429 responses per page while respecting Retry-After.",
+        "passed": true,
+        "schema_version": 1
+      }
+    }
+  },
+  "python": "3.13.14",
+  "source_revision": "bd7ab78a264e9539fa38590486583e7f381c9c76",
+  "test_stand": "1.2.0"
+}

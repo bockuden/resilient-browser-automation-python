@@ -1,0 +1,74 @@
+{
+  "checkpoint_after_page": 2,
+  "level": 7,
+  "logins": 2,
+  "pages": [
+    {
+      "elapsed_ms": 11,
+      "item_ids": [
+        "item-001",
+        "item-002",
+        "item-003",
+        "item-004",
+        "item-005"
+      ],
+      "page": 1,
+      "retry_wait_seconds": [],
+      "statuses": [
+        200
+      ]
+    },
+    {
+      "elapsed_ms": 30,
+      "item_ids": [
+        "item-006",
+        "item-007",
+        "item-008",
+        "item-009",
+        "item-010"
+      ],
+      "page": 2,
+      "retry_wait_seconds": [],
+      "statuses": [
+        200
+      ]
+    },
+    {
+      "elapsed_ms": 43,
+      "item_ids": [
+        "item-011",
+        "item-012",
+        "item-013",
+        "item-014",
+        "item-015"
+      ],
+      "page": 3,
+      "retry_wait_seconds": [],
+      "statuses": [
+        401,
+        200
+      ]
+    },
+    {
+      "elapsed_ms": 48,
+      "item_ids": [
+        "item-016",
+        "item-017",
+        "item-018",
+        "item-019",
+        "item-020"
+      ],
+      "page": 4,
+      "retry_wait_seconds": [],
+      "statuses": [
+        200
+      ]
+    }
+  ],
+  "reprocessed_pages": [],
+  "resumed_at_page": 3,
+  "run_id": "f8cb763bbb1f4c53b4bafee012750ded",
+  "schema_version": 1,
+  "selector_changes_handled": [],
+  "session_expirations": 1
+}
