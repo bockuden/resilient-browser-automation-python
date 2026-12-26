@@ -18,14 +18,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_directory", type=Path)
     parser.add_argument("output_directory", type=Path)
+    parser.add_argument("--levels", nargs="+", type=int, default=list(range(1, 6)))
     args = parser.parse_args()
+    expected_levels = set(args.levels)
+    if not expected_levels or not expected_levels <= set(range(1, 11)):
+        parser.error("levels must be between 1 and 10")
     results: dict[int, tuple[dict[str, object], dict[str, object]]] = {}
     run_ids: set[str] = set()
     for evidence_path in args.run_directory.rglob("evidence.json"):
         evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
         level = evidence["level"]
-        if level not in range(1, 6) or level in results or evidence["run_id"] in run_ids:
-            raise ValueError("Expected one distinct run for each of levels 1–5")
+        if level not in expected_levels or level in results or evidence["run_id"] in run_ids:
+            raise ValueError("Expected one distinct run for each requested level")
         run_ids.add(evidence["run_id"])
         validation = subprocess.run(
             [
@@ -72,8 +76,8 @@ def main() -> None:
                 "database": {"state": job[0], "checkpoint_page": job[1], "items": rows},
             },
         )
-    if set(results) != set(range(1, 6)):
-        raise ValueError("Missing one or more levels")
+    if set(results) != expected_levels:
+        raise ValueError("Missing one or more requested levels")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     manifest = {
         "source_revision": revision,
