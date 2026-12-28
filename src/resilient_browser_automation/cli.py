@@ -19,6 +19,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Page, StorageState
 
 from resilient_browser_automation import __version__
 from resilient_browser_automation.authentication import BrowserAuthenticator
@@ -701,6 +702,7 @@ async def _execute_owned(
     attempt_count = 0
     attempt_started_at = job_started_at
     checkpoint_page = 0
+    browser_state: StorageState | None = None
     active_capture: FailureArtifactCapture | None = None
     artifact_manifest: str | None = None
     artifact_warning: str | None = None
@@ -809,6 +811,7 @@ async def _execute_owned(
         async def collect_browser_job() -> tuple[str, tuple[str, ...]]:
             nonlocal attempt_count, attempt_started_at, active_capture
             nonlocal start_page, initial_page, navigation_url
+            nonlocal browser_state
             if options.resume_page_parameter and checkpoint_page >= start_page:
                 start_page = checkpoint_page + 1
                 initial_page = start_page
@@ -853,7 +856,12 @@ async def _execute_owned(
 
             @asynccontextmanager
             async def browser_job_with_capture(browser: BrowserManager) -> Any:
-                async with browser.open_job() as browser_job:
+                job_context = (
+                    browser.open_job(storage_state=browser_state)
+                    if browser_state is not None
+                    else browser.open_job()
+                )
+                async with job_context as browser_job:
                     nonlocal page_ref, context_ref
                     page_ref = getattr(browser_job, "page", None)
                     context_ref = getattr(browser_job, "context", None)
@@ -874,8 +882,6 @@ async def _execute_owned(
             try:
                 async with BrowserManager() as browser:
                     async with browser_job_with_capture(browser) as browser_job:
-                        await target_limiter.wait_turn()
-                        response = await browser_job.page.goto(navigation_url)
                         authenticator = BrowserAuthenticator(
                             job.target.username,
                             job.target.password,
@@ -887,6 +893,36 @@ async def _execute_owned(
                                 else None
                             ),
                         )
+
+                        async def authenticate(page: Page) -> None:
+                            nonlocal browser_state
+                            await authenticator.authenticate_if_required(page)
+                            if options.resume_page_parameter:
+                                browser_state = await browser_job.context.storage_state()
+
+                        # Subscribe before navigation so an early API error retains Retry-After.
+                        adapter = CatalogAdapter(
+                            browser_job.page,
+                            selectors=options.selectors,
+                            on_authentication_required=authenticate,
+                            before_operation=target_limiter.wait_turn,
+                            on_rate_limited=lambda retry_after: target_limiter.extend_cooldown(
+                                retry_after,
+                                fallback_seconds=options.worker.retry.initial_delay_seconds,
+                            ),
+                            on_raw_item_ids=(
+                                evidence_recorder.record_raw_item_ids
+                                if evidence_recorder is not None
+                                else None
+                            ),
+                            on_selector_fallback=(
+                                evidence_recorder.record_selector_fallback
+                                if evidence_recorder is not None
+                                else None
+                            ),
+                        )
+                        await target_limiter.wait_turn()
+                        response = await browser_job.page.goto(navigation_url)
                         if response is None:
                             raise TransientTargetError("catalog navigation returned no response")
                         if response.status == 429 or 500 <= response.status <= 599:
@@ -904,7 +940,7 @@ async def _execute_owned(
                             raise PermanentTargetError(
                                 f"catalog navigation failed: HTTP {response.status}"
                             )
-                        await authenticator.authenticate_if_required(browser_job.page)
+                        await authenticate(browser_job.page)
 
                         async def persist_page(
                             page_number: int, records: tuple[CatalogRecord, ...]
@@ -934,26 +970,7 @@ async def _execute_owned(
                                 count=len(records),
                             )
 
-                        result = await CatalogAdapter(
-                            browser_job.page,
-                            selectors=options.selectors,
-                            on_authentication_required=authenticator.authenticate_if_required,
-                            before_operation=target_limiter.wait_turn,
-                            on_rate_limited=lambda retry_after: target_limiter.extend_cooldown(
-                                retry_after,
-                                fallback_seconds=options.worker.retry.initial_delay_seconds,
-                            ),
-                            on_raw_item_ids=(
-                                evidence_recorder.record_raw_item_ids
-                                if evidence_recorder is not None
-                                else None
-                            ),
-                            on_selector_fallback=(
-                                evidence_recorder.record_selector_fallback
-                                if evidence_recorder is not None
-                                else None
-                            ),
-                        ).extract(
+                        result = await adapter.extract(
                             page_limit=page_limit,
                             start_page=start_page,
                             initial_page=initial_page,
