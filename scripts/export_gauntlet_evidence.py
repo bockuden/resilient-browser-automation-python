@@ -12,6 +12,22 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any
+
+
+def _normalize(evidence: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **{key: value for key, value in evidence.items() if key not in {"run_id", "pages"}},
+        "pages": [
+            {
+                "page": page["page"],
+                "statuses": page["statuses"],
+                "item_ids": page["item_ids"],
+                "retry_count": len(page["retry_wait_seconds"]),
+            }
+            for page in evidence["pages"]
+        ],
+    }
 
 
 def main() -> None:
@@ -19,16 +35,19 @@ def main() -> None:
     parser.add_argument("run_directory", type=Path)
     parser.add_argument("output_directory", type=Path)
     parser.add_argument("--levels", nargs="+", type=int, default=list(range(1, 6)))
+    parser.add_argument("--repeats", type=int, default=1)
     args = parser.parse_args()
     expected_levels = set(args.levels)
     if not expected_levels or not expected_levels <= set(range(1, 11)):
         parser.error("levels must be between 1 and 10")
-    results: dict[int, tuple[dict[str, object], dict[str, object]]] = {}
+    if args.repeats < 1:
+        parser.error("repeats must be positive")
+    results: dict[int, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
     run_ids: set[str] = set()
     for evidence_path in args.run_directory.rglob("evidence.json"):
         evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
         level = evidence["level"]
-        if level not in expected_levels or level in results or evidence["run_id"] in run_ids:
+        if level not in expected_levels or evidence["run_id"] in run_ids:
             raise ValueError("Expected one distinct run for each requested level")
         run_ids.add(evidence["run_id"])
         validation = subprocess.run(
@@ -69,28 +88,49 @@ def main() -> None:
                 "0.99"
             ):
                 raise ValueError(f"Level {level} has unexpected values for {item_id}")
-        results[level] = (
-            evidence,
-            {
-                "validation": report,
-                "database": {"state": job[0], "checkpoint_page": job[1], "items": rows},
-            },
+        results.setdefault(level, []).append(
+            (
+                evidence,
+                {
+                    "validation": report,
+                    "database": {"state": job[0], "checkpoint_page": job[1], "items": rows},
+                },
+            )
         )
     if set(results) != expected_levels:
         raise ValueError("Missing one or more requested levels")
+    for level, runs in results.items():
+        if len(runs) != args.repeats:
+            raise ValueError(f"Level {level} requires {args.repeats} distinct runs")
+        runs.sort(key=lambda run: run[0]["run_id"])
+        for evidence, report in runs[1:]:
+            if (
+                _normalize(evidence) != _normalize(runs[0][0])
+                or report["database"] != runs[0][1]["database"]
+            ):
+                raise ValueError(f"Level {level} has inconsistent repeated results")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     manifest = {
         "source_revision": revision,
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "python": platform.python_version(),
         "test_stand": version("resilient-automation-test-stand"),
-        "levels": {str(level): results[level][1] for level in sorted(results)},
+        "levels": {
+            str(level): (
+                results[level][0][1]
+                if args.repeats == 1
+                else {"normalized_results_match": True, "runs": [run[1] for run in results[level]]}
+            )
+            for level in sorted(results)
+        },
     }
     args.output_directory.mkdir(parents=True, exist_ok=True)
-    for level, (evidence, _) in sorted(results.items()):
-        (args.output_directory / f"level-{level}.json").write_text(
-            json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
+    for level, runs in sorted(results.items()):
+        for index, (evidence, _) in enumerate(runs, 1):
+            suffix = f"-run-{index}" if args.repeats > 1 else ""
+            (args.output_directory / f"level-{level}{suffix}.json").write_text(
+                json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
     (args.output_directory / "verification.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
