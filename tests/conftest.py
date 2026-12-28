@@ -47,7 +47,7 @@ def stand_instance(tmp_path_factory: pytest.TempPathFactory) -> Iterator[StandIn
                 ],
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
             )
             try:
                 base_url = f"http://127.0.0.1:{port}"
