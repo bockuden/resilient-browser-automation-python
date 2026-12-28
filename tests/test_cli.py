@@ -304,6 +304,9 @@ def test_execution_failure_and_cancellation_have_distinct_exit_codes(
     expected_state: JobState,
 ) -> None:
     class FakePage:
+        def on(self, event: str, callback: object) -> None:
+            del event, callback
+
         async def goto(self, url: str) -> None:
             if cancel:
                 raise asyncio.CancelledError

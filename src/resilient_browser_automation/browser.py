@@ -11,6 +11,7 @@ from playwright.async_api import (
     BrowserContext,
     Page,
     Playwright,
+    StorageState,
     async_playwright,
 )
 from playwright.async_api import (
@@ -30,8 +31,9 @@ async def _bounded_cleanup(cleanup: Callable[[], Awaitable[object | None]]) -> N
 class BrowserJob:
     """One job's isolated browser context and its initial page."""
 
-    def __init__(self, browser: Browser) -> None:
+    def __init__(self, browser: Browser, *, storage_state: StorageState | None = None) -> None:
         self._browser = browser
+        self._storage_state = storage_state
         self._context: BrowserContext | None = None
         self._page: Page | None = None
 
@@ -54,7 +56,11 @@ class BrowserJob:
     async def __aenter__(self) -> BrowserJob:
         if self._context is not None:
             raise RuntimeError("browser job context is already active")
-        context = await self._browser.new_context()
+        context = (
+            await self._browser.new_context(storage_state=self._storage_state)
+            if self._storage_state is not None
+            else await self._browser.new_context()
+        )
         try:
             page = await context.new_page()
         except BaseException as initialization_error:
@@ -100,10 +106,10 @@ class BrowserManager:
             raise RuntimeError("browser manager is not active")
         return self._browser
 
-    def open_job(self) -> BrowserJob:
+    def open_job(self, *, storage_state: StorageState | None = None) -> BrowserJob:
         """Create a job scope; each call creates a new, isolated context."""
 
-        return BrowserJob(self.browser)
+        return BrowserJob(self.browser, storage_state=storage_state)
 
     async def __aenter__(self) -> BrowserManager:
         if self._playwright is not None or self._browser is not None:

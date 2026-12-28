@@ -6,7 +6,7 @@ import asyncio
 from typing import cast
 
 import pytest
-from playwright.async_api import Browser, BrowserContext, Page, Playwright
+from playwright.async_api import Browser, BrowserContext, Page, Playwright, StorageState
 from playwright.async_api import Error as PlaywrightError
 
 import resilient_browser_automation.browser as browser_module
@@ -49,8 +49,10 @@ class FakeBrowser:
         self.context = context
         self.close_error = close_error
         self.closed = False
+        self.storage_state: StorageState | None = None
 
-    async def new_context(self) -> BrowserContext:
+    async def new_context(self, *, storage_state: StorageState | None = None) -> BrowserContext:
+        self.storage_state = storage_state
         return cast(BrowserContext, self.context)
 
     async def close(self) -> None:
@@ -142,6 +144,17 @@ def test_page_initialization_failure_closes_owned_context() -> None:
         assert context.closed
         with pytest.raises(RuntimeError, match="not active"):
             _ = job.context
+
+    asyncio.run(run())
+
+
+def test_job_restores_supplied_browser_state() -> None:
+    state: StorageState = {"cookies": [], "origins": []}
+    browser = FakeBrowser(FakeContext())
+
+    async def run() -> None:
+        async with BrowserJob(cast(Browser, browser), storage_state=state):
+            assert browser.storage_state is state
 
     asyncio.run(run())
 

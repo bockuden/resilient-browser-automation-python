@@ -366,6 +366,15 @@ class CatalogAdapter:
             return
         if response.status >= 400:
             self._last_error_response = response
+        elif response.status == 200 and self._last_error_response is not None:
+            previous = urlsplit(self._last_error_response.url)
+            current = urlsplit(response.url)
+            if (current.scheme, current.netloc, current.path) == (
+                previous.scheme,
+                previous.netloc,
+                previous.path,
+            ):
+                self._last_error_response = None
 
     async def _read_records(self, page_number: int) -> list[CatalogRecord]:
         catalog = self._page.get_by_test_id(self._selectors.catalog)
