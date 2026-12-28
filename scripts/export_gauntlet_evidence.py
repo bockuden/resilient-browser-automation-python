@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import sqlite3
 import subprocess
@@ -115,6 +116,7 @@ def main() -> None:
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "python": platform.python_version(),
         "test_stand": version("resilient-automation-test-stand"),
+        "stand_mode": os.environ.get("RBA_TEST_STAND_MODE", "docker"),
         "levels": {
             str(level): (
                 results[level][0][1]

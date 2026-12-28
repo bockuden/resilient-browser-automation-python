@@ -40,3 +40,8 @@ uv run --locked python scripts/export_gauntlet_evidence.py artifacts/gauntlet/ve
 
 The [retained report](evidence/gauntlet/levels-9-10/verification.json) includes
 the validator and SQLite results for both runs of each level.
+
+If Docker is unavailable, set `$env:RBA_TEST_STAND_MODE='local'` before the
+test and export commands. This starts the same pinned Test Stand Python package
+on a loopback port and records the mode in the report. Docker remains the default.
+Remove the variable with `Remove-Item Env:RBA_TEST_STAND_MODE` to restore it.
