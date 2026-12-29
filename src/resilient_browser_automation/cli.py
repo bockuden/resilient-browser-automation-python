@@ -1082,19 +1082,32 @@ async def _execute_owned(
             outcome = JobOutcome.COMPLETED
             exit_code = 0
             await store.set_job_state(job.job_id, JobState.COMPLETED)
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as cancellation:
         outcome = JobOutcome.CANCELLED
         exit_code = _CANCELLED
         error_message = "job cancelled"
         if active_capture is not None:
-            await active_capture.discard()
+            try:
+                await active_capture.discard()
+            except Exception as cleanup_error:
+                cancellation.add_note(
+                    f"Artifact cleanup also failed ({type(cleanup_error).__name__})."
+                )
         if new_job_insert_started and not created:
             try:
                 created = await store.get_job(job.job_id) is not None
             except Exception:
                 created = False
         if created:
-            await asyncio.shield(store.set_job_state(job.job_id, JobState.CANCELLED))
+            try:
+                await asyncio.shield(store.set_job_state(job.job_id, JobState.CANCELLED))
+            except Exception as state_error:
+                cancellation.add_note(
+                    f"Cancellation state could not be persisted ({type(state_error).__name__})."
+                )
+                error_message = redact_sensitive_text(
+                    f"{error_message}; could not persist cancelled state: {state_error}"
+                )
         if propagate_cancellation:
             raise
     except Exception as error:
