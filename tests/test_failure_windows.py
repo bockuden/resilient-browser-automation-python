@@ -89,3 +89,69 @@ def test_committed_page_survives_failure_before_finalization(tmp_path: Path) -> 
         await _assert_state(store, JobState.FAILED, 2, (1, 2))
 
     asyncio.run(run())
+
+def test_cancellation_inside_transaction_waits_for_atomic_commit(tmp_path: Path) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    class GatedStore(SQLiteStore):
+        def _connect(self) -> sqlite3.Connection:
+            connection = super()._connect()
+
+            def gate() -> int:
+                entered.set()
+                if not release.wait(timeout=3):
+                    raise TimeoutError("transaction gate was not released")
+                return 0
+
+            connection.create_function("transaction_gate", 0, gate)
+            return connection
+
+    async def run() -> None:
+        database = tmp_path / "cancel-commit.sqlite3"
+        await _running_store(database)
+        store = GatedStore(database)
+        with sqlite3.connect(database) as connection:
+            connection.execute(
+                """CREATE TRIGGER pause_insert BEFORE INSERT ON catalog_records
+                   WHEN NEW.item_id = 'item-2'
+                   BEGIN SELECT transaction_gate(); END"""
+            )
+        task = asyncio.create_task(store.save_page("failure-window", 2, (_record(2),)))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            task.cancel()
+            await asyncio.sleep(0.02)
+            assert not task.done()
+            # A separate reader sees only the previous committed transaction.
+            await _assert_state(SQLiteStore(database), JobState.RUNNING, 1, (1,))
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=3)
+        await _assert_state(SQLiteStore(database), JobState.RUNNING, 2, (1, 2))
+
+    asyncio.run(run())
+
+
+def test_lock_contention_fails_within_sqlite_timeout_without_advancing(tmp_path: Path) -> None:
+    async def run() -> None:
+        database = tmp_path / "locked.sqlite3"
+        store = await _running_store(database, timeout=0.1)
+        connection = sqlite3.connect(database)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            with pytest.raises(StorageError, match="could not commit page 2") as raised:
+                await asyncio.wait_for(
+                    store.save_page("failure-window", 2, (_record(2),)), timeout=2
+                )
+            assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
+            assert "locked" in str(raised.value.__cause__).lower()
+            await _assert_state(store, JobState.RUNNING, 1, (1,))
+        finally:
+            connection.rollback()
+            connection.close()
+        await store.save_page("failure-window", 2, (_record(2),))
+        await _assert_state(store, JobState.RUNNING, 2, (1, 2))
+
+    asyncio.run(run())
