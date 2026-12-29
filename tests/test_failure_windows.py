@@ -16,7 +16,9 @@ from resilient_browser_automation.storage import JobState, SQLiteStore
 
 def _record(number: int) -> CatalogRecord:
     return CatalogRecord(
-        item_id=f"item-{number}", name=f"Item {number}", price=Decimal("1.25"),
+        item_id=f"item-{number}",
+        name=f"Item {number}",
+        price=Decimal("1.25"),
         source_url="https://catalog.example/items",
     )
 
@@ -24,12 +26,14 @@ def _record(number: int) -> CatalogRecord:
 async def _running_store(path: Path, *, timeout: float = 1) -> SQLiteStore:
     store = SQLiteStore(path, timeout_seconds=timeout)
     await store.initialize()
-    await store.create_job(JobSpec(
-        job_id="failure-window",
-        target=TargetConfig(name="catalog", base_url="https://catalog.example"),
-        target_url="https://catalog.example/items",
-        page_limit=3,
-    ))
+    await store.create_job(
+        JobSpec(
+            job_id="failure-window",
+            target=TargetConfig(name="catalog", base_url="https://catalog.example"),
+            target_url="https://catalog.example/items",
+            page_limit=3,
+        )
+    )
     await store.set_job_state("failure-window", JobState.RUNNING)
     await store.save_page("failure-window", 1, (_record(1),))
     return store
@@ -89,6 +93,7 @@ def test_committed_page_survives_failure_before_finalization(tmp_path: Path) -> 
         await _assert_state(store, JobState.FAILED, 2, (1, 2))
 
     asyncio.run(run())
+
 
 def test_cancellation_inside_transaction_waits_for_atomic_commit(tmp_path: Path) -> None:
     entered = threading.Event()
