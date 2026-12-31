@@ -14,76 +14,134 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  integration:
-    name: Test Stand integration
+  static:
+    name: Static checks
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-
-      - name: Verify locked environment
-        run: uv sync --locked --all-groups
-
-      - name: Install Chromium and system dependencies
-        run: uv run --locked python -m playwright install --with-deps chromium
-
-      - name: Run Test Stand integration tests
-        env:
-          RBA_FAILURE_ARTIFACTS_DIR: ${{ runner.temp }}/controlled-test-stand-failure-artifacts
-        run: uv run --locked pytest tests/integration -m integration
-
-      - name: Upload controlled Test Stand failure artifacts
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-stand-failure-artifacts
-          path: ${{ runner.temp }}/controlled-test-stand-failure-artifacts/
-          if-no-files-found: ignore
-          retention-days: 3
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - run: uv sync --locked --all-groups
+      - name: Lint, format and types
+        run: |
+          uv run --locked ruff check .
+          uv run --locked ruff format --check .
+          uv run --locked mypy src tests
 
   quality:
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
+      # Check the supported interpreter range without duplicating browser runs.
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - run: uv sync --locked --all-groups
+      - name: Unit and storage tests
+        run: uv run --locked pytest --junitxml=reports/unit.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          name: unit-python-${{ matrix.python-version }}
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 3
 
-      - name: Verify locked environment
-        run: uv sync --locked --all-groups --python ${{ matrix.python-version }}
+  integration:
+    name: Test Stand integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RBA_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - run: uv sync --locked --all-groups
+      - run: uv run --locked playwright install --with-deps chromium
+      - name: Record browser and stand environment
+        run: uv run --locked python scripts/record_ci_environment.py reports/environment.json
+      - name: Browser and storage integration
+        env:
+          RBA_FAILURE_ARTIFACTS_DIR: ${{ runner.temp }}/browser-failures
+        run: >-
+          uv run --locked pytest tests/integration -m integration
+          --ignore=tests/integration/test_gauntlet_levels_1_5.py
+          --ignore=tests/integration/test_gauntlet_levels_6_8.py
+          --ignore=tests/integration/test_gauntlet_levels_9_10.py
+          --junitxml=reports/integration.xml
+          --basetemp=${{ runner.temp }}/browser-tests
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-integration-reports
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-failure-artifacts
+          path: ${{ runner.temp }}/browser-failures/
+          if-no-files-found: ignore
+          retention-days: 3
 
-      - name: Run tests
-        run: uv run --locked pytest
-
-      - name: Check lint and formatting
-        run: |
-          uv run --locked ruff check .
-          uv run --locked ruff format --check .
-
-      - name: Check types
-        run: uv run --locked mypy src tests
+  gauntlet:
+    name: Gauntlet evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      RBA_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - run: uv sync --locked --all-groups
+      - run: uv run --locked playwright install --with-deps chromium
+      - name: Record browser and stand environment
+        run: uv run --locked python scripts/record_ci_environment.py reports/environment.json
+      - name: Run levels 1–5
+        run: >-
+          uv run --locked pytest -m integration tests/integration/test_gauntlet_levels_1_5.py
+          --basetemp=${{ runner.temp }}/gauntlet-1-5 --junitxml=reports/levels-1-5.xml
+      - name: Validate levels 1–5
+        run: >-
+          uv run --locked python scripts/export_gauntlet_evidence.py
+          ${{ runner.temp }}/gauntlet-1-5 reports/levels-1-5 --levels 1 2 3 4 5
+      - name: Run levels 6–8
+        run: >-
+          uv run --locked pytest -m integration tests/integration/test_gauntlet_levels_6_8.py
+          --basetemp=${{ runner.temp }}/gauntlet-6-8 --junitxml=reports/levels-6-8.xml
+      - name: Validate levels 6–8
+        run: >-
+          uv run --locked python scripts/export_gauntlet_evidence.py
+          ${{ runner.temp }}/gauntlet-6-8 reports/levels-6-8 --levels 6 7 8
+      - name: Run levels 9–10 twice
+        run: >-
+          uv run --locked pytest -m integration tests/integration/test_gauntlet_levels_9_10.py
+          --basetemp=${{ runner.temp }}/gauntlet-9-10 --junitxml=reports/levels-9-10.xml
+      - name: Validate repeated levels 9–10
+        run: >-
+          uv run --locked python scripts/export_gauntlet_evidence.py
+          ${{ runner.temp }}/gauntlet-9-10 reports/levels-9-10 --levels 9 10 --repeats 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gauntlet-validated-reports
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 7
